@@ -1,5 +1,29 @@
 import random
 import math
+from collections import deque
+
+# Max distance (metres) a shot is realistically attempted from is defined
+# on the Pitch (shooting_range).
+
+# RL action space (discrete). Returned by an RL policy and injected into
+# choose_event() so a learned agent can decide what to do with the ball.
+ACTION_SHOOT = 0
+ACTION_PASS_FWD = 1
+ACTION_PASS_MID = 2
+ACTION_PASS_BACK = 3
+ACTION_DRIBBLE = 4
+ACTION_HOLD = 5  # safe pass / keep possession
+
+ACTION_NAMES = {
+    ACTION_SHOOT: "shoot",
+    ACTION_PASS_FWD: "pass forward",
+    ACTION_PASS_MID: "pass midfield",
+    ACTION_PASS_BACK: "pass back",
+    ACTION_DRIBBLE: "dribble",
+    ACTION_HOLD: "hold",
+}
+
+# --------------------------------------------------------------------------
 
 
 class Pitch:
@@ -17,6 +41,7 @@ class Pitch:
 
         self.center_circle_radius = 9.15
 
+        # max distance a shot is realistically attempted from
         self.shooting_range = 30
 
 
@@ -69,6 +94,8 @@ class Team:
 
         self.goals = 0
         self.shots = 0
+        self.shots_on_target = 0
+        self.shots_off_target = 0
         self.completed_passes = 0
         self.failed_passes = 0
         self.possession_minutes = 0
@@ -90,7 +117,7 @@ class Team:
 class Match:
     TICKS_PER_MINUTE = 4
 
-    def __init__(self, home, away):
+    def __init__(self, home, away, quiet=False):
         self.pitch = Pitch()
 
         self.home = home
@@ -103,15 +130,37 @@ class Match:
         self.home_goals = 0
         self.away_goals = 0
 
-        self.possession = random.choice([home, away])
+        self.quiet = quiet
+        # team that kicks off the match; also kicks off the second half
+        self._kickoff_team = random.choice([home, away])
+        self.possession = self._kickoff_team
         self.ball_position = self.pitch.center
         self.ball_carrier = self.closest_to_ball(self.possession)
 
         self.finished = False
         self._tick_accumulator = 0
 
+        # last few commentary lines, for an on-screen ticker
+        self.commentary_log = deque(maxlen=8)
+
+        # set when the first half ends; the front end pauses the match
+        self.half_time = False
+
+        # --- RL hooks -------------------------------------------------
+        # policy(obs, team) -> action int; when set and the team in
+        # possession is policy_team, the agent's action decides the event.
+        self.policy = None
+        self.policy_team = None
+        # set by the RL env right before advance_minute() when the
+        # learning team is in possession; cleared after use.
+        self.forced_action = None
+        self.forced_pass_role = None
+
     def commentary(self, text):
-        print(f"{self.minute:02d}' {text}")
+        line = f"{self.minute:02d}' {text}"
+        if not self.quiet:
+            print(line)
+        self.commentary_log.append(line)
 
     def switch_possession(self):
         self.possession = self.away if self.possession == self.home else self.home
@@ -136,7 +185,8 @@ class Match:
             step_y *= scale
 
         new_pos = (player.position[0] + step_x, player.position[1] + step_y)
-        new_pos = (clamp(new_pos[0], 0, self.pitch.length), clamp(new_pos[1], 0, self.pitch.width))
+        new_pos = (clamp(new_pos[0], 0, self.pitch.length),
+                   clamp(new_pos[1], 0, self.pitch.width))
 
         player.distance_covered += distance(player.position, new_pos)
         player.position = new_pos
@@ -156,6 +206,12 @@ class Match:
         # push the team's shape up the pitch when attacking, drop it
         # off when defending
         line_shift = 0.15 if in_possession else -0.08
+        if in_possession and player.role == "FWD":
+            # forwards push into the penalty area once the ball is in
+            # the final third, creating a target for forward passes
+            ball_progress = (self.ball_position[0] - own_x) * direction
+            if ball_progress > self.pitch.length * 0.6:
+                line_shift = 0.30
         line = clamp(player.base_line + line_shift, 0.05, 0.95)
         target_x = own_x + (opp_x - own_x) * line
 
@@ -220,20 +276,50 @@ class Match:
     # events
     # ------------------------------------------------------------------
 
-    def simulate_pass(self):
+    def simulate_pass(self, pass_role=None):
         team = self.possession
         opponent = self.opponent_of(team)
 
         passer = self.closest_to_ball(team)
-        receiver = self.random_outfield_player(team)
 
-        while receiver == passer:
-            receiver = self.random_outfield_player(team)
+        own_x = team.defending_goal[0]
+        opp_x = team.attacking_goal[0]
+        direction = 1 if opp_x > own_x else -1
+
+        # When an RL agent requests a specific role, pick the best
+        # available teammate of that role; otherwise fall back to the
+        # forward-biased random selection.
+        if pass_role:
+            candidates = [p for p in team.players
+                          if p is not passer and p.role == pass_role]
+            if not candidates:
+                candidates = [p for p in team.players if p is not passer]
+        else:
+            candidates = [p for p in team.players if p is not passer]
+
+        if pass_role:
+            # directed pass: choose the closest eligible teammate of that
+            # role to the ball (most likely to keep possession)
+            receiver = min(candidates,
+                           key=lambda p: distance(p.position, passer.position))
+        else:
+            # forward-biased random receiver
+            weights = []
+            for p in candidates:
+                progress = (p.position[0] - own_x) * direction
+                weights.append(0.3 + 2.0 * progress / self.pitch.length)
+            receiver = random.choices(candidates, weights=weights, k=1)[0]
 
         pass_distance = distance(passer.position, receiver.position)
 
         distance_penalty = (pass_distance / self.pitch.length) * 30
-        success_chance = (passer.passing - distance_penalty) / 100
+
+        # a defender closing the passer down makes the pass harder
+        nearest_opponent = self.closest_to_ball(opponent)
+        pressure = distance(passer.position, nearest_opponent.position)
+        pressure_penalty = clamp((6.0 - pressure) / 6.0, 0.0, 1.0) * 15.0
+
+        success_chance = (passer.passing - distance_penalty - pressure_penalty) / 100
         success = random.random() < max(success_chance, 0.05)
 
         if success:
@@ -258,8 +344,11 @@ class Match:
     def simulate_dribble(self):
         team = self.possession
         dribbler = self.closest_to_ball(team)
+        nearest_opponent = self.closest_to_ball(self.opponent_of(team))
 
-        success = random.random() < dribbler.dribbling / 100
+        pressure = distance(dribbler.position, nearest_opponent.position)
+        pressure_penalty = clamp((5.0 - pressure) / 5.0, 0.0, 1.0) * 20.0
+        success = random.random() < (dribbler.dribbling / 100) - pressure_penalty
 
         step = 3 + dribbler.dribbling / 100 * 5
         direction = 1 if team.attacking_goal[0] > dribbler.position[0] else -1
@@ -292,14 +381,29 @@ class Match:
 
         self.commentary(f"{shooter.name} shoots from {shot_distance:.1f}m!")
 
-        distance_penalty = (shot_distance / self.pitch.shooting_range) * 20
+        # --- conversion factors ---------------------------------------
+        # distance: sharp drop-off beyond the edge of the box
+        distance_factor = clamp(1.0 - (shot_distance / 28.0) ** 1.5, 0.05, 1.0)
+        # a defender next to the shooter cuts conversion down
+        nearest_defender = self.closest_to_ball(defending)
+        pressure = distance(shooter.position, nearest_defender.position)
+        pressure_factor = clamp(1.0 - pressure / 6.0, 0.2, 1.0)
+        # keeper quality directly reduces conversion
+        keeper_factor = clamp(1.5 - keeper.goalkeeping / 100.0, 0.35, 1.0)
 
-        shot_score = shooter.shooting - distance_penalty + random.randint(-10, 10)
-        save_score = keeper.goalkeeping + random.randint(-10, 10)
+        goal_probability = clamp(
+            (shooter.shooting / 100.0)
+            * distance_factor
+            * pressure_factor
+            * keeper_factor,
+            0.02,
+            0.85,
+        )
 
-        if shot_score > save_score:
+        if random.random() < goal_probability:
             shooter.goals += 1
             attacking.goals += 1
+            attacking.shots_on_target += 1
 
             if attacking == self.home:
                 self.home_goals += 1
@@ -315,9 +419,27 @@ class Match:
             self.switch_possession()
             self.ball_carrier = self.closest_to_ball(self.possession)
         else:
-            self.commentary(f"{keeper.name} makes the save.")
-            self.ball_position = keeper.position
-            self.ball_carrier = keeper
+            # not a goal: either a save (on target) or off target
+            if random.random() < 0.35:
+                attacking.shots_on_target += 1
+                self.commentary(f"{keeper.name} makes the save from {shooter.name}.")
+                self.ball_position = keeper.position
+                self.ball_carrier = keeper
+                self.switch_possession()
+            else:
+                attacking.shots_off_target += 1
+                if random.random() < 0.70:
+                    self.commentary(f"{shooter.name}'s shot goes wide. Goal kick.")
+                    self.ball_position = keeper.position
+                    self.ball_carrier = keeper
+                    self.switch_possession()
+                else:
+                    self.commentary(
+                        f"{shooter.name}'s shot is blocked by {nearest_defender.name}."
+                    )
+                    self.ball_position = nearest_defender.position
+                    self.ball_carrier = nearest_defender
+                    self.switch_possession()
 
     def choose_event(self, team):
         shooter = self.closest_to_ball(team)
@@ -325,19 +447,48 @@ class Match:
 
         weights = {"pass": 60, "dribble": 30, "shot": 10}
 
+        # only realistically shoot from within shooting range
         if shot_distance > self.pitch.shooting_range:
             weights["shot"] = 0
             weights["dribble"] += 5
             weights["pass"] += 5
+        # inside shooting range the side looks to shoot; the closer to
+        # goal, the more shoot-heavy the choices become
+        elif shot_distance < self.pitch.penalty_box_length:
+            weights = {"pass": 20, "dribble": 20, "shot": 60}
+        else:
+            weights = {"pass": 40, "dribble": 20, "shot": 40}
 
         events = list(weights.keys())
         w = list(weights.values())
         return random.choices(events, weights=w, k=1)[0]
 
+    def swap_ends(self):
+        """Teams change ends at half time: attacking and defending goals
+        flip, formations reset, and the team that did not kick off the
+        match kicks off the second half."""
+        self.home.attacking_goal, self.home.defending_goal = (
+            self.home.defending_goal, self.home.attacking_goal)
+        self.away.attacking_goal, self.away.defending_goal = (
+            self.away.defending_goal, self.away.attacking_goal)
+
+        self.home.place_formation()
+        self.away.place_formation()
+
+        self.possession = (self.away if self._kickoff_team is self.home
+                           else self.home)
+        self.ball_position = self.pitch.center
+        self.ball_carrier = self.closest_to_ball(self.possession)
+        self.commentary("Second half kick-off.")
+
+    # ------------------------------------------------------------------
+    # minute / frame API
+    # ------------------------------------------------------------------
+
     def play(self):
         print(f"\nKick Off! {self.home.name} vs {self.away.name}\n")
 
-        for minute in range(1, 91):
+        for _ in range(1, 91):
             self.advance_minute()
 
         print("\n========== FULL TIME ==========")
@@ -346,34 +497,35 @@ class Match:
 
         self.print_stats()
 
-    # ------------------------------------------------------------------
-    # frame/tick-oriented API (for a Pygame or other real-time renderer)
-    # ------------------------------------------------------------------
-
     def advance_minute(self):
-        """Run exactly one in-game minute: off-ball movement ticks,
-        then resolve the minute's event. This is what play() calls in
-        a loop, and it's also what a renderer's game loop should call
-        once it has advanced enough real time to cover a minute."""
+        """Resolve one in-game minute: off-ball ticks, then the minute's
+        event. Called by play() and by the Pygame front end via update()."""
+        prev_minute = self.minute
         self.minute += 1
         self.possession.possession_minutes += 1
 
         if self.minute == 45:
-            print("\n========== HALF TIME ==========")
-            print(
-                f"Score: {self.home.name} {self.home_goals}-{self.away_goals} {self.away.name}"
-            )
-            print("================================\n")
+            if not self.quiet:
+                print("\n========== HALF TIME ==========")
+                print(
+                    f"Score: {self.home.name} {self.home_goals}-{self.away_goals} {self.away.name}"
+                )
+                print("================================\n")
+            self.half_time = True
+
+        # swap ends once play resumes for the second half
+        if prev_minute == 45 and self.minute == 46:
+            self.swap_ends()
 
         for _ in range(self.TICKS_PER_MINUTE):
             self.tick()
 
         self.ball_carrier = self.closest_to_ball(self.possession)
 
-        event = self.choose_event(self.possession)
+        event, pass_role = self.decide_event(self.possession)
 
         if event == "pass":
-            self.simulate_pass()
+            self.simulate_pass(pass_role=pass_role)
         elif event == "dribble":
             self.simulate_dribble()
         else:
@@ -382,12 +534,35 @@ class Match:
         if self.minute >= 90:
             self.finished = True
 
+    def decide_event(self, team):
+        """Pick this minute's event. If an RL policy is active for this
+        team and a forced action was set by the environment, use it;
+        otherwise fall back to the heuristic choose_event(). Returns
+        (event, pass_role) where pass_role is None unless the event is a
+        pass the agent wants directed at a specific role."""
+        if (self.policy is not None and team is self.policy_team
+                and self.forced_action is not None):
+            action = self.forced_action
+            self.forced_action = None
+            role = self.forced_pass_role
+            self.forced_pass_role = None
+            if action == ACTION_SHOOT:
+                return "shot", None
+            if action == ACTION_DRIBBLE:
+                return "dribble", None
+            if action == ACTION_HOLD:
+                return "pass", "MID"
+            return "pass", {ACTION_PASS_FWD: "FWD",
+                            ACTION_PASS_MID: "MID",
+                            ACTION_PASS_BACK: "DEF"}.get(action, "MID")
+
+        event = self.choose_event(team)
+        return event, None
+
     def update(self):
         """One rendering-frame's worth of simulation work. Cheap and
         safe to call every Pygame frame: it only does real simulation
-        work (a full minute) once enough ticks have accumulated, so
-        the match plays out smoothly instead of jumping a whole
-        minute per frame."""
+        work (a full minute) once enough ticks have accumulated."""
         if self.finished:
             return
 
@@ -397,6 +572,10 @@ class Match:
             self.advance_minute()
         else:
             self.tick()
+
+    # ------------------------------------------------------------------
+    # statistics
+    # ------------------------------------------------------------------
 
     def print_stats(self):
         total_possession = self.home.possession_minutes + self.away.possession_minutes
@@ -408,8 +587,8 @@ class Match:
         print("-" * 35)
 
         print("Shots")
-        print(f"{self.home.name:<15}: {self.home.shots}")
-        print(f"{self.away.name:<15}: {self.away.shots}\n")
+        print(f"{self.home.name:<15}: {self.home.shots} ({self.home.shots_on_target} on target)")
+        print(f"{self.away.name:<15}: {self.away.shots} ({self.away.shots_on_target} on target)\n")
 
         print("Completed Passes")
         print(f"{self.home.name:<15}: {self.home.completed_passes}")
@@ -434,27 +613,62 @@ class Match:
                 print(f"{p.name}: {p.goals}")
 
 
-def create_match():
-    """Build the same Barcelona vs Madrid match the original script
-    hard-coded at import time, but as a callable factory so importing
-    this module (e.g. from a Pygame front end) doesn't immediately
-    kick off a 90-minute console simulation."""
+def create_match(quiet=False):
+    """Build the Barcelona vs Madrid match as a callable factory so
+    importing this module (e.g. from a Pygame front end) doesn't
+    immediately kick off a 90-minute console simulation.
+
+    Set quiet=True to suppress the per-minute commentary (useful for
+    headless / batch simulations)."""
     pitch = Pitch()
 
-    # base_line: 0 = own goal line, 1 = opponent goal line. Roughly a
-    # 2-outfield "1 defender + 1 forward" shape for now.
-    home_players = [
-        Player("Messi", 95, 94, 97, role="FWD", line=0.65, width=44),
-        Player("Pedri", 78, 91, 88, role="DEF", line=0.35, width=24),
-    ]
+    # 4-4-2: base_line 0 = own goal line, 1 = opponent goal line.
+    # Widths spread across the pitch so passing lanes exist.
+    home_players = (
+        # defence
+        [
+            Player("Araujo", 66, 74, 70, role="DEF", line=0.18, width=12, max_speed=1.1),
+            Player("Kounde", 70, 80, 74, role="DEF", line=0.18, width=30, max_speed=1.15),
+            Player("Christensen", 68, 76, 68, role="DEF", line=0.18, width=46, max_speed=1.1),
+            Player("Balde", 64, 78, 80, role="DEF", line=0.18, width=58, max_speed=1.15),
+        ]
+        # midfield
+        + [
+            Player("Pedri", 78, 91, 88, role="MID", line=0.50, width=14, max_speed=1.3),
+            Player("De Jong", 80, 86, 84, role="MID", line=0.50, width=34, max_speed=1.3),
+            Player("Gavi", 72, 84, 86, role="MID", line=0.50, width=54, max_speed=1.3),
+            Player("Olmo", 80, 82, 85, role="MID", line=0.50, width=64, max_speed=1.3),
+        ]
+        # attack
+        + [
+            Player("Messi", 95, 94, 97, role="FWD", line=0.78, width=30, max_speed=1.4),
+            Player("Raphinha", 84, 80, 88, role="FWD", line=0.78, width=44, max_speed=1.4),
+        ]
+    )
 
-    away_players = [
-        Player("Mbappe", 94, 84, 94, role="FWD", line=0.65, width=24),
-        Player("Bellingham", 82, 88, 86, role="DEF", line=0.35, width=44),
-    ]
+    away_players = (
+        [
+            Player("Carvajal", 68, 78, 76, role="DEF", line=0.18, width=12, max_speed=1.1),
+            Player("Rudiger", 70, 74, 70, role="DEF", line=0.18, width=30, max_speed=1.1),
+            Player("Alaba", 72, 82, 78, role="DEF", line=0.18, width=46, max_speed=1.15),
+            Player("Mendy", 64, 76, 82, role="DEF", line=0.18, width=58, max_speed=1.15),
+        ]
+        + [
+            Player("Valverde", 82, 84, 86, role="MID", line=0.50, width=14, max_speed=1.3),
+            Player("Tchouameni", 68, 85, 72, role="MID", line=0.50, width=34, max_speed=1.25),
+            Player("Camavinga", 74, 84, 85, role="MID", line=0.50, width=54, max_speed=1.3),
+            Player("Bellingham", 82, 88, 86, role="MID", line=0.50, width=64, max_speed=1.35),
+        ]
+        + [
+            Player("Mbappe", 94, 84, 94, role="FWD", line=0.78, width=30, max_speed=1.45),
+            Player("Vinicius", 88, 82, 94, role="FWD", line=0.78, width=44, max_speed=1.45),
+        ]
+    )
 
-    home_keeper = Player("Ter Stegen", 0, 0, 0, goalkeeping=92, role="GK")
-    away_keeper = Player("Courtois", 0, 0, 0, goalkeeping=94, role="GK")
+    home_keeper = Player("Ter Stegen", 0, 0, 0, goalkeeping=92, role="GK",
+                         line=0.03, width=34, max_speed=0.9)
+    away_keeper = Player("Courtois", 0, 0, 0, goalkeeping=94, role="GK",
+                         line=0.03, width=34, max_speed=0.9)
 
     home = Team(
         "Barcelona", home_players, home_keeper,
@@ -465,7 +679,7 @@ def create_match():
         attacking_goal=pitch.home_goal, defending_goal=pitch.away_goal,
     )
 
-    return Match(home, away)
+    return Match(home, away, quiet=quiet)
 
 
 if __name__ == "__main__":
