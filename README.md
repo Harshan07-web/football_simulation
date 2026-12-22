@@ -23,6 +23,10 @@ football_simulation/
 │   │   ├── env.py        # gym-like wrapper around Match
 │   │   ├── train.py      # self-improvement training loop
 │   │   └── play.py       # watch a trained agent play
+│   ├── physics/          # 3D physics engine (PyBullet)
+│   │   └── physics_engine.py  # rigid-body players, dynamic ball
+│   ├── render3d/         # 3D rendering layer (PyOpenGL)
+│   │   └── renderer.py   # pitch, players, ball, camera
 │   └── legacy/           # historical versions v1–v4 (reference only)
 │       ├── v1_simulate.py
 │       ├── v2_simulate.py
@@ -61,6 +65,29 @@ python run.py headless
 ```
 python run.py trials 200
 ```
+
+### 3D match (PyBullet physics + OpenGL rendering)
+
+```
+python run.py play3d
+```
+
+3D match with RL-controlled home team:
+
+```
+python run.py play3d --rl
+```
+
+3D physics only, no window:
+
+```
+python run.py headless3d
+python run.py headless3d --rl
+```
+
+Controls (3D window): `ESC` quit · `SPACE` pause/resume · `MOUSE` look
+around · `WASD` move camera · `Q/E` camera up/down · `R` follow ball ·
+`C` toggle follow mode
 
 ### Reinforcement learning
 
@@ -124,4 +151,5 @@ Python 3.10+. Install dependencies:
 pip install -r requirements.txt
 ```
 
-This installs `pygame` (for the window) and `numpy` (for the RL agent).
+This installs `pygame` (2D window), `numpy` (RL agent), `PyOpenGL`
+(3D rendering), and `pybullet` (3D physics).

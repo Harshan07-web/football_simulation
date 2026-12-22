@@ -2,14 +2,17 @@
 
 Usage
 -----
-    python run.py play                # graphical match (Pygame window)
+    python run.py play                # graphical match (Pygame 2D window)
     python run.py headless            # one match, no window, fast
     python run.py trials 200          # aggregate statistics over N matches
     python run.py train               # train the RL agent (2000 matches)
     python run.py train --episodes 5000
-    python run.py watch               # watch a trained RL agent play
-    python run.py watch rl/model.npz  # watch a specific model file
+    python run.py watch               # watch a trained RL agent play (2D)
+    python run.py watch rl/model.npz  # watch a specific model file (2D)
     python run.py console             # text-only 90-minute match
+    python run.py play3d              # 3D match with PyBullet + OpenGL
+    python run.py play3d --rl         # 3D match with RL-controlled home team
+    python run.py headless3d          # 3D physics only, no window
 
 All commands run from the project root. The `src/` package is added to
 the Python path automatically.
@@ -57,6 +60,38 @@ def cmd_train(**kwargs):
         sys.argv = old_argv
 
 
+def cmd_play3d(**kwargs):
+    from ui.main3d import main as main3d
+
+    old_argv = sys.argv
+    sys.argv = ["main3d.py"]
+    for k, v in kwargs.items():
+        if v is True:
+            sys.argv.append(f"--{k}")
+        elif v is not None:
+            sys.argv.extend([f"--{k}", str(v)])
+    try:
+        main3d()
+    finally:
+        sys.argv = old_argv
+
+
+def cmd_headless3d(**kwargs):
+    from ui.main3d import main as main3d
+
+    old_argv = sys.argv
+    sys.argv = ["main3d.py", "--headless"]
+    for k, v in kwargs.items():
+        if v is True:
+            sys.argv.append(f"--{k}")
+        elif v is not None:
+            sys.argv.extend([f"--{k}", str(v)])
+    try:
+        main3d()
+    finally:
+        sys.argv = old_argv
+
+
 def cmd_watch(model="models/model.npz", seed=None, quiet=False):
     old_argv = sys.argv
     sys.argv = ["rl/play.py", model]
@@ -85,6 +120,16 @@ def main():
         cmd_play()
     elif command == "headless":
         cmd_headless()
+    elif command == "play3d":
+        kwargs = {}
+        if "--rl" in args:
+            kwargs["rl"] = True
+        cmd_play3d(**kwargs)
+    elif command == "headless3d":
+        kwargs = {}
+        if "--rl" in args:
+            kwargs["rl"] = True
+        cmd_headless3d(**kwargs)
     elif command == "trials":
         n = int(args[0]) if args else 200
         cmd_trials(n)
