@@ -21,6 +21,13 @@ from core.match_sim import (create_match, distance, ACTION_SHOOT, ACTION_PASS_FW
 ACTIONS = [ACTION_SHOOT, ACTION_PASS_FWD, ACTION_PASS_MID,
            ACTION_PASS_BACK, ACTION_DRIBBLE, ACTION_HOLD]
 
+# Which receiver role each directed pass action targets.
+PASS_ROLES = {
+    ACTION_PASS_FWD: "FWD",
+    ACTION_PASS_MID: "MID",
+    ACTION_PASS_BACK: "DEF",
+}
+
 
 class FootballEnv:
     def __init__(self, match=None, learning_team="home", quiet=True):
@@ -60,9 +67,10 @@ class FootballEnv:
         # Let the agent act only when its team has the ball.
         if in_possession and action is not None:
             self.match.forced_action = action
+            self.match.forced_pass_role = PASS_ROLES.get(action)
         else:
             self.match.forced_action = None
-        self.match.forced_pass_role = None
+            self.match.forced_pass_role = None
 
         self.match.advance_minute()
 
@@ -95,7 +103,6 @@ class FootballEnv:
 
         # ball carrier and their ratings
         carrier = m.ball_carrier
-        is_our_carrier = carrier in team.all_players()
 
         def norm_x(x):
             return x / m.pitch.length

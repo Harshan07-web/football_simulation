@@ -67,7 +67,6 @@ class Renderer3D:
         self._alpha = 1.0
         self.font = None
         self.paused = False
-        self._hud_surfaces = []
         self._hud_score = (0, 0)
         self._hud_minute = 0
 
@@ -233,7 +232,6 @@ class Renderer3D:
         glEnable(GL_LIGHTING)
 
     def draw(self, physics_engine, minute, score):
-        self._hud_surfaces = []
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         self._apply_camera()
         self._draw_pitch()
@@ -271,7 +269,9 @@ class Renderer3D:
         self._hud_minute = minute
 
     def draw_hud_overlay(self):
-        if not self._hud_surfaces:
+        """Draw the score / minute / pause HUD on top of the OpenGL
+        frame. Rendered directly each frame so it always shows."""
+        if self.font is None:
             return
         lines = []
         if self.paused:

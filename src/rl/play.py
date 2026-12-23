@@ -25,7 +25,7 @@ from rl.env import FootballEnv, ACTIONS
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("model", nargs="?", default="rl/model.npz",
+    parser.add_argument("model", nargs="?", default="models/model.npz",
                         help="path to saved model npz")
     parser.add_argument("--seed", type=int, default=None,
                         help="random seed for the match")

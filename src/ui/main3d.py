@@ -43,12 +43,10 @@ class Match3D:
         self.paused = False
 
         self.physics = build_world(self.match.home, self.match.away)
-        self.obs_dim = 12
 
         self.physics_steps_per_minute = int(PHYSICS_HZ / TICKS_PER_MINUTE)
         self.steps_since_minute = 0
 
-        self.last_action = None
         self.minute = 0
         self.home_goals = 0
         self.away_goals = 0
@@ -130,13 +128,15 @@ class Match3D:
             obs = self._obs_for_rl()
             probs, value, *_ = self.rl_agent.forward(obs)
             action = int(np.argmax(probs))
-            self.last_action = action
 
         if action is not None:
             m.forced_action = action
+            m.forced_pass_role = {ACTION_PASS_FWD: "FWD",
+                                  ACTION_PASS_MID: "MID",
+                                  ACTION_PASS_BACK: "DEF"}.get(action)
         else:
             m.forced_action = None
-        m.forced_pass_role = None
+            m.forced_pass_role = None
 
         m.advance_minute()
         self._sync_physics_to_match()

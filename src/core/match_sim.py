@@ -131,7 +131,8 @@ class Match:
         self.away_goals = 0
 
         self.quiet = quiet
-        # team that kicks off the match; also kicks off the second half
+        # team that kicks off the match; the other team kicks off the
+        # second half after ends are swapped
         self._kickoff_team = random.choice([home, away])
         self.possession = self._kickoff_team
         self.ball_position = self.pitch.center

@@ -135,8 +135,9 @@ class ActorCritic:
             # --- Entropy bonus gradient wrt logits ---
             if self.entropy_coef > 0.0:
                 logp = np.log(probs + 1e-12)
-                sum_logp_plus_1 = float((logp + 1.0).sum())
-                d_entropy = -(logp + 1.0) + probs * sum_logp_plus_1
+                # d/dlogits of -sum(p * log p) = -(logp + 1) + p * sum(p * (logp + 1))
+                sum_p_logp_plus_1 = float((probs * (logp + 1.0)).sum())
+                d_entropy = -(logp + 1.0) + probs * sum_p_logp_plus_1
                 d_logits = d_logits + self.entropy_coef * d_entropy
 
             # Backprop actor + critic into shared trunk via h2
