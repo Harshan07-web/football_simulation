@@ -50,6 +50,10 @@ def run_headless():
 
 def run_trials(trials):
     """Run N headless matches and print aggregate accuracy statistics."""
+    if trials <= 0:
+        print("Number of trials must be >= 1.")
+        return
+
     home_name = away_name = None
     home_wins = draws = away_wins = 0
     total_goals = 0
@@ -153,6 +157,7 @@ def main():
                 elif state == STATE_HALFTIME:
                     state = STATE_PLAYING
                     paused = False
+                    renderer.overlay = None
                 elif state == STATE_FULLTIME:
                     running = False
 
@@ -168,6 +173,7 @@ def main():
                                        match.home.name, match.away.name)
             elif match.half_time:
                 match.half_time = False
+                prev_score = (match.home_goals, match.away_goals)
                 state = STATE_HALFTIME
                 halftime_timer = HALFTIME_FRAMES
                 renderer.show_halftime(match.home_goals, match.away_goals,
@@ -194,6 +200,7 @@ def main():
             halftime_timer -= 1
             if halftime_timer <= 0:
                 state = STATE_PLAYING
+                renderer.overlay = None
 
         renderer.draw()
         pygame.display.flip()

@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import os
+import random
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -61,7 +62,10 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default="models/model.npz")
     args = parser.parse_args()
+    if args.episodes < 1 or args.eval_every < 1 or args.eval_episodes < 1:
+        parser.error("--episodes, --eval-every, and --eval-episodes must be >= 1")
 
+    random.seed(args.seed)
     np.random.seed(args.seed)
 
     env = FootballEnv(learning_team="home", quiet=True)

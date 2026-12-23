@@ -1,15 +1,17 @@
 """3D front end for the football simulation.
 
-Runs PyBullet physics at a fixed timestep, advances the match_sim
-minute-by-minute logic, and renders everything with PyOpenGL. RL
-policies can control the home team's players.
+Runs continuous 60Hz PyBullet physics and football rules, renders the
+stadium, articulated players, and rolling ball with PyOpenGL, and
+supports fixed broadcast cameras, goal replays, live xG analytics,
+formation switching, timeline scrubbing, sound FX, and legacy/MAPPO RL.
 """
 
 from __future__ import annotations
 
 import argparse
-import math
+from collections import deque
 import os
+import random
 import sys
 
 import numpy as np
@@ -17,194 +19,112 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pygame
-from pygame.locals import *
 
-from core.match_sim import (
-    create_match, ACTION_SHOOT, ACTION_PASS_FWD, ACTION_PASS_MID,
-    ACTION_PASS_BACK, ACTION_DRIBBLE, ACTION_HOLD,
-)
-from physics.physics_engine import (
-    PhysicsEngine, build_world, PITCH_LENGTH, PITCH_WIDTH,
-)
+from physics.sim3d import Match3D, PHYSICS_HZ, FORMATION_NAMES
 from render3d.renderer import Renderer3D
-
-PHYSICS_HZ = 60.0
-TICKS_PER_MINUTE = 4
+from ui.sound import SoundFX
 
 
-class Match3D:
-    """Combines match_sim logic with 3D physics."""
-
-    def __init__(self, rl_agent=None, rl_team="home", quiet=True):
-        self.match = create_match(quiet=quiet)
-        self.rl_agent = rl_agent
-        self.rl_team = rl_team
-        self.quiet = quiet
-        self.paused = False
-
-        self.physics = build_world(self.match.home, self.match.away)
-
-        self.physics_steps_per_minute = int(PHYSICS_HZ / TICKS_PER_MINUTE)
-        self.steps_since_minute = 0
-
-        self.minute = 0
-        self.home_goals = 0
-        self.away_goals = 0
-        self.finished = False
-
-    def reset(self):
-        self.match = create_match(quiet=self.quiet)
-        self.physics = build_world(self.match.home, self.match.away)
-        self.steps_since_minute = 0
-        self.minute = 0
-        self.home_goals = 0
-        self.away_goals = 0
-        self.finished = False
-
-    def _obs_for_rl(self):
-        m = self.match
-        team = self.match.home if self.rl_team == "home" else self.match.away
-
-        ball = self.physics.get_ball_state()
-        ball_x, ball_z = ball["position"]
-        attack_goal_x = PITCH_LENGTH if team.attacking_goal[0] > 52.5 else 0.0
-
-        carrier = None
-        carrier_idx = 0
-        for i, pl in enumerate(team.players):
-            ps = self.physics.get_player_state(self.rl_team, i)
-            bx, bz = ball["position"]
-            px, pz = ps["position"]
-            if math.hypot(px - bx, pz - bz) < 1.5:
-                carrier = pl
-                carrier_idx = i
-                break
-
-        if carrier is None:
-            carrier = team.players[0]
-            cx, cz = self.physics.get_player_state(self.rl_team, 0)["position"]
-        else:
-            cx, cz = ball["position"]
-
-        progress = (ball_x if attack_goal_x > 52.5 else PITCH_LENGTH - ball_x) / PITCH_LENGTH
-
-        obs = np.array([
-            ball_x / PITCH_LENGTH,
-            ball_z / PITCH_WIDTH,
-            progress,
-            carrier.shooting / 100.0,
-            carrier.passing / 100.0,
-            carrier.dribbling / 100.0,
-            math.hypot(ball_x - attack_goal_x, ball_z - 34.0) / PITCH_LENGTH,
-            0.0,
-            0.5,
-            0.0,
-            1.0 if m.possession is team else 0.0,
-            m.minute / 90.0,
-        ], dtype=np.float64)
-        return obs
-
-    def step_physics(self, dt):
-        steps = int(dt * PHYSICS_HZ)
-        for _ in range(steps):
-            self.physics.step()
-        self.steps_since_minute += steps
-
-    def advance_minute_if_ready(self):
-        if self.steps_since_minute >= self.physics_steps_per_minute:
-            self.steps_since_minute -= self.physics_steps_per_minute
-            self._resolve_match_minute()
-
-    def _resolve_match_minute(self):
-        m = self.match
-        team = m.possession
-
-        rl_in_possession = (self.rl_agent is not None and
-                            team is (self.match.home if self.rl_team == "home"
-                                     else self.match.away))
-
-        action = None
-        if rl_in_possession:
-            obs = self._obs_for_rl()
-            probs, value, *_ = self.rl_agent.forward(obs)
-            action = int(np.argmax(probs))
-
-        if action is not None:
-            m.forced_action = action
-            m.forced_pass_role = {ACTION_PASS_FWD: "FWD",
-                                  ACTION_PASS_MID: "MID",
-                                  ACTION_PASS_BACK: "DEF"}.get(action)
-        else:
-            m.forced_action = None
-            m.forced_pass_role = None
-
-        m.advance_minute()
-        self._sync_physics_to_match()
-
-        self.minute = m.minute
-        self.home_goals = m.home_goals
-        self.away_goals = m.away_goals
-        self.finished = m.finished
-
-    def _sync_physics_to_match(self):
-        m = self.match
-        for team_name, team in (("home", m.home), ("away", m.away)):
-            for i, pl in enumerate(team.players):
-                self.physics.set_player_position(team_name, i, pl.position)
-            self.physics.set_player_position(team_name, len(team.players),
-                                             team.goalkeeper.position)
-
-        bx, bz = m.ball_position
-        self.physics.set_ball_position((bx, bz))
-
-        if m.finished or (m.minute > 0 and
-                (m.home_goals != self.home_goals or
-                 m.away_goals != self.away_goals)):
-            self.physics.set_ball_position((52.5, 34.0))
-
-    def get_render_states(self):
-        return self.physics.get_all_states()
-
-    def disconnect(self):
-        self.physics.disconnect()
+def _load_rl_or_mappo(model_path: str):
+    """Auto-detect ContinuousPPO vs legacy ActorCritic from .npz file."""
+    data = np.load(model_path, allow_pickle=False)
+    if "model_type" in data and str(data["model_type"]) == "continuous_ppo":
+        from rl.ppo import ContinuousPPO, OBS_DIM_MAPPO, ACT_DIM_MAPPO
+        pol = ContinuousPPO(OBS_DIM_MAPPO, ACT_DIM_MAPPO)
+        pol.load(model_path)
+        return "mappo", pol
+    from rl.agent import ActorCritic
+    ag = ActorCritic(12, 6, seed=0)
+    ag.load(model_path)
+    return "legacy", ag
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rl", action="store_true",
                         help="control home team with RL agent")
+    parser.add_argument("--mappo", action="store_true",
+                        help="control home outfield with continuous MAPPO policy")
+    parser.add_argument("--self-play", action="store_true",
+                        help="also run MAPPO on away team")
     parser.add_argument("--rl-model", default="models/model.npz",
                         help="path to RL model npz")
+    parser.add_argument("--mappo-model", default="models/mappo.npz",
+                        help="path to MAPPO model npz")
+    parser.add_argument("--home-formation", default="4-4-2", choices=FORMATION_NAMES)
+    parser.add_argument("--away-formation", default="4-4-2", choices=FORMATION_NAMES)
+    parser.add_argument("--export-replay", default="",
+                        help="optional path to export JSON replay log on exit")
     parser.add_argument("--headless", action="store_true",
                         help="run without rendering window")
+    parser.add_argument("--minutes", type=int, default=None,
+                        help="match duration in minutes (default: unlimited in 3D window, 5 in headless)")
+    parser.add_argument("--no-sound", action="store_true",
+                        help="disable synthesized sound effects")
     parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
 
     if args.seed is not None:
+        random.seed(args.seed)
         np.random.seed(args.seed)
 
     rl_agent = None
-    if args.rl:
-        from rl.agent import ActorCritic
-        rl_agent = ActorCritic(12, 6, seed=0)
-        if os.path.exists(args.rl_model):
-            rl_agent.load(args.rl_model)
-            print(f"Loaded RL model from {args.rl_model}")
+    mappo_home = None
+    mappo_away = None
+
+    if args.mappo:
+        if os.path.exists(args.mappo_model):
+            _, mappo_home = _load_rl_or_mappo(args.mappo_model)
+            print(f"Loaded MAPPO model from {args.mappo_model}")
+            if args.self_play:
+                _, mappo_away = _load_rl_or_mappo(args.mappo_model)
         else:
+            from rl.ppo import ContinuousPPO, OBS_DIM_MAPPO, ACT_DIM_MAPPO
+            mappo_home = ContinuousPPO(OBS_DIM_MAPPO, ACT_DIM_MAPPO, seed=0)
+            print(f"MAPPO model {args.mappo_model} not found; using initial policy.")
+    elif args.rl:
+        if os.path.exists(args.rl_model):
+            kind, pol = _load_rl_or_mappo(args.rl_model)
+            if kind == "mappo":
+                mappo_home = pol
+                print(f"Loaded MAPPO model from {args.rl_model}")
+            else:
+                rl_agent = pol
+                print(f"Loaded RL model from {args.rl_model}")
+        else:
+            from rl.agent import ActorCritic
+            rl_agent = ActorCritic(12, 6, seed=0)
             print(f"Model {args.rl_model} not found; using random policy.")
 
-    match3d = Match3D(rl_agent=rl_agent, rl_team="home", quiet=True)
+    max_minutes = args.minutes if args.minutes is not None else (5 if args.headless else None)
+    match3d = Match3D(
+        rl_agent=rl_agent,
+        rl_team="home",
+        quiet=True,
+        max_minutes=max_minutes,
+        home_formation=args.home_formation,
+        away_formation=args.away_formation,
+        mappo_home=mappo_home,
+        mappo_away=mappo_away,
+        record_replay=not args.headless,
+    )
 
     if args.headless:
+        dt = 1.0 / PHYSICS_HZ
         while not match3d.finished:
-            match3d.step_physics(1.0 / PHYSICS_HZ)
-            match3d.advance_minute_if_ready()
-        print(f"\nFull time: {match3d.home_goals}-{match3d.away_goals}")
+            match3d.step_physics(dt)
+        print(f"\nFull time: {match3d.home_goals}-{match3d.away_goals} "
+              f"(xG {match3d.stats['home']['xg']:.2f}-{match3d.stats['away']['xg']:.2f})")
+        if args.export_replay:
+            match3d.export_replay(args.export_replay)
         match3d.disconnect()
         return
 
     renderer = Renderer3D()
     renderer.init()
+
+    sfx = SoundFX(enabled=not args.no_sound)
+    sfx.init()
 
     running = True
     clock = pygame.time.Clock()
@@ -213,10 +133,17 @@ def main():
 
     prev_states = match3d.get_render_states()
     curr_states = match3d.get_render_states()
+    renderer.set_states(prev_states, curr_states, 1.0)
+
+    replay_ring = deque(maxlen=140)
+    replay_frames = []
+    replay_pos = 0.0
+    goal_wait = 0.0
+    prev_goals = (0, 0)
+    scrub_idx = None
 
     while running:
-        dt = clock.tick(60) / 1000.0
-        accumulator += dt
+        dt = min(clock.tick(60) / 1000.0, 0.1)
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -225,40 +152,135 @@ def main():
                 if event.key == pygame.K_ESCAPE:
                     running = False
                 elif event.key == pygame.K_SPACE:
-                    match3d.paused = not match3d.paused
+                    if scrub_idx is not None:
+                        scrub_idx = None
+                        match3d.paused = False
+                    elif replay_frames:
+                        replay_frames.clear()
+                        goal_wait = 0.0
+                    else:
+                        match3d.paused = not match3d.paused
+                elif event.key == pygame.K_s:
+                    renderer.show_stats = not renderer.show_stats
+                elif event.key == pygame.K_f:
+                    match3d.cycle_formation("home")
+                elif event.key == pygame.K_LEFTBRACKET:
+                    if match3d.replay_log:
+                        match3d.paused = True
+                        if scrub_idx is None:
+                            scrub_idx = max(0, len(match3d.replay_log) - 1)
+                        scrub_idx = max(0, scrub_idx - 10)
+                elif event.key == pygame.K_RIGHTBRACKET:
+                    if match3d.replay_log:
+                        match3d.paused = True
+                        if scrub_idx is None:
+                            scrub_idx = len(match3d.replay_log) - 1
+                        scrub_idx = min(len(match3d.replay_log) - 1, scrub_idx + 10)
                 elif event.key == pygame.K_r:
-                    renderer.cam_follow = True
+                    match3d.reset()
+                    replay_ring.clear()
+                    replay_frames.clear()
+                    scrub_idx = None
+                    goal_wait = 0.0
+                    prev_goals = (0, 0)
+                    prev_states = match3d.get_render_states()
+                    curr_states = match3d.get_render_states()
+                    renderer.set_states(prev_states, curr_states, 1.0)
+                    accumulator = 0.0
+                elif event.key == pygame.K_m:
+                    renderer.muted = sfx.toggle_mute()
                 elif event.key == pygame.K_c:
-                    renderer.cam_follow = not renderer.cam_follow
+                    renderer.cycle_camera()
+                elif event.key == pygame.K_1:
+                    renderer.set_camera_mode(0)
+                elif event.key == pygame.K_2:
+                    renderer.set_camera_mode(1)
+                elif event.key == pygame.K_3:
+                    renderer.set_camera_mode(2)
+                elif event.key == pygame.K_4:
+                    renderer.set_camera_mode(3)
 
-        if not match3d.paused and renderer.cam_follow:
-            rel = pygame.mouse.get_rel()
-            renderer.cam_yaw += rel[0] * 0.2
-            renderer.cam_pitch = max(-80, min(80,
-                renderer.cam_pitch - rel[1] * 0.2))
+        display_score = (match3d.home_goals, match3d.away_goals)
+        display_sec = match3d.elapsed_seconds
+        display_banner = match3d.banner_text
+        display_banner_on = match3d.banner_timer > 0.0
 
-        if not match3d.paused and not match3d.finished:
-            while accumulator >= fixed_dt:
-                match3d.step_physics(fixed_dt)
-                accumulator -= fixed_dt
-                match3d.advance_minute_if_ready()
+        if scrub_idx is not None and match3d.replay_log:
+            rec = match3d.replay_log[scrub_idx]
+            renderer.scrub_active = True
+            renderer.replay_active = False
+            renderer.set_states(rec["states"], rec["states"], 1.0)
+            renderer.update_camera(dt)
+            display_score = tuple(rec["score"])
+            display_sec = rec["t"]
+            display_banner = rec["banner"]
+            display_banner_on = bool(display_banner)
+        elif replay_frames:
+            renderer.scrub_active = False
+            replay_pos += dt * 27.0
+            idx = int(replay_pos)
+            if idx >= len(replay_frames) - 1:
+                replay_frames.clear()
+                renderer.replay_active = False
+            else:
+                frac = replay_pos - idx
+                renderer.replay_active = True
+                renderer.set_states(replay_frames[idx], replay_frames[idx + 1], frac)
+                renderer.update_camera(dt)
+                display_banner_on = True
+        else:
+            renderer.scrub_active = False
+            renderer.replay_active = False
+            if not match3d.paused and not match3d.finished:
+                accumulator += dt
+                while accumulator >= fixed_dt:
+                    prev_states = curr_states
+                    match3d.step_physics(fixed_dt)
+                    curr_states = match3d.get_render_states()
+                    replay_ring.append(curr_states)
+                    accumulator -= fixed_dt
 
-            prev_states = curr_states
-            curr_states = match3d.get_render_states()
-            alpha = accumulator / fixed_dt
-            renderer.set_states(prev_states, curr_states, alpha)
+                cur_goals = (match3d.home_goals, match3d.away_goals)
+                if cur_goals != prev_goals:
+                    prev_goals = cur_goals
+                    goal_wait = 0.65
 
-        renderer._handle_camera_input(dt)
+                if goal_wait > 0.0:
+                    goal_wait -= dt
+                    if goal_wait <= 0.0 and len(replay_ring) > 10:
+                        replay_frames = list(replay_ring)
+                        replay_pos = 0.0
 
-        score = (match3d.home_goals, match3d.away_goals)
-        renderer.draw(match3d.physics, match3d.minute, score)
+                alpha = accumulator / fixed_dt
+                renderer.set_states(prev_states, curr_states, alpha)
+
+            for cue in match3d.consume_audio_events():
+                sfx.play(cue)
+
+            renderer.update_camera(dt)
+
+        renderer.paused = match3d.paused
+        renderer.finished = match3d.finished
+
+        renderer.draw(
+            match3d.physics,
+            match3d.minute,
+            display_score,
+            elapsed_seconds=display_sec,
+            banner=display_banner,
+            banner_active=display_banner_on,
+            stats=match3d.stats,
+            formations=(match3d.formations["home"], match3d.formations["away"]),
+        )
         renderer.draw_hud_overlay()
         pygame.display.flip()
 
+    if args.export_replay:
+        match3d.export_replay(args.export_replay)
+        print(f"Exported replay to {args.export_replay}")
     renderer.shutdown()
     match3d.disconnect()
 
 
 if __name__ == "__main__":
     main()
-

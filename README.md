@@ -66,13 +66,13 @@ python run.py headless
 python run.py trials 200
 ```
 
-### 3D match (PyBullet physics + OpenGL rendering)
+### 3D match (continuous PyBullet physics + OpenGL rendering)
 
 ```
 python run.py play3d
 ```
 
-3D match with RL-controlled home team:
+3D match with RL-controlled home team (unlimited continuous play):
 
 ```
 python run.py play3d --rl
@@ -82,12 +82,28 @@ python run.py play3d --rl
 
 ```
 python run.py headless3d
-python run.py headless3d --rl
+python run.py headless3d --rl --minutes 5
 ```
 
-Controls (3D window): `ESC` quit · `SPACE` pause/resume · `MOUSE` look
-around · `WASD` move camera · `Q/E` camera up/down · `R` follow ball ·
-`C` toggle follow mode
+Controls (3D window): `1`–`4` fixed camera angles · `C` cycle camera ·
+`F` cycle formation (`4-4-2`/`4-3-3`/`4-2-3-1`/`3-5-2`) · `S` live xG/stats ·
+`[` / `]` scrub replay timeline · `SPACE` pause/resume · `R` reset ·
+`M` mute/unmute audio · `ESC` quit
+
+Multi-agent continuous PPO mode:
+
+```
+python run.py play3d --mappo
+```
+
+### Browser 3D viewer
+
+Watch the continuous 3D simulation directly in any web browser:
+
+```
+python run.py web
+python run.py web --rl
+```
 
 ### Reinforcement learning
 
@@ -95,6 +111,13 @@ Train an agent (2000 matches by default, saves to `models/model.npz`):
 
 ```
 python run.py train
+```
+
+Train or fine-tune directly inside continuous 3D physics:
+
+```
+python run.py train3d --init models/model.npz --episodes 60 --out models/model3d.npz
+python run.py train-mappo --episodes 40 --out models/mappo.npz
 ```
 
 Train longer with custom settings:

@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Football Simulation 3D — Broadcast Viewer</title>
+<style>
+  :root {
+    --bg: #0b111d;
+    --panel: rgba(13, 19, 32, 0.90);
+    --border: rgba(75, 130, 230, 0.45);
+    --text: #eef3fb;
+    --muted: #9aa7bd;
+    --accent: #4a8af4;
+    --gold: #f0be40;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 100vh;
+    padding: 10px;
+    gap: 8px;
+  }
+  .toolbar, .scrubber {
+    width: 100%;
+    max-width: 1280px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 14px;
+  }
+  .brand { font-weight: 700; font-size: 15px; letter-spacing: 0.3px; }
+  .brand span { color: var(--accent); }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button, select {
+    background: #1b2538;
+    color: var(--text);
+    border: 1px solid #2e3e5c;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12.5px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover, select:hover { background: #263550; border-color: var(--accent); }
+  button.active { background: var(--accent); border-color: #7eb0ff; color: #fff; font-weight: 600; }
+  .stage {
+    position: relative;
+    width: 100%;
+    max-width: 1280px;
+    aspect-ratio: 16 / 9;
+    background: #0e1624;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    box-shadow: 0 18px 45px rgba(0,0,0,0.45);
+  }
+  canvas { width: 100%; height: 100%; display: block; }
+  .stats-panel {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+    background: rgba(12, 16, 26, 0.88);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 16px;
+    font-size: 13px;
+    line-height: 1.55;
+    min-width: 260px;
+    display: none;
+    pointer-events: none;
+  }
+  .stats-panel.visible { display: block; }
+  .stats-title { font-weight: 700; color: var(--accent); margin-bottom: 6px; font-size: 14px; }
+  .stats-row { display: flex; justify-content: space-between; gap: 14px; }
+  .stats-label { color: var(--muted); }
+  .scrubber input[type="range"] { flex: 1; min-width: 200px; accent-color: var(--accent); }
+  .status-dot {
+    display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    background: #3dd67a; margin-right: 6px;
+  }
+  .status-dot.offline { background: #ef5350; }
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="brand"><span class="status-dot" id="connDot"></span>Football Simulation <span>3D Live</span></div>
+    <div class="controls">
+      <button id="cam0" class="active" onclick="setCam(0)">1 Wide</button>
+      <button id="cam1" onclick="setCam(1)">2 Full Pitch</button>
+      <button id="cam2" onclick="setCam(2)">3 Zoom</button>
+      <button id="cam3" onclick="setCam(3)">4 Tactical</button>
+      <select id="formSelect" onchange="sendCtrl('set_formation', this.value)" title="Home Formation">
+        <option value="4-4-2">4-4-2</option>
+        <option value="4-3-3">4-3-3</option>
+        <option value="4-2-3-1">4-2-3-1</option>
+        <option value="3-5-2">3-5-2</option>
+      </select>
+      <button id="btnPause" onclick="sendCtrl('pause')">Pause</button>
+      <button onclick="sendCtrl('reset')">Reset</button>
+      <button id="btnRL" onclick="sendCtrl('toggle_rl')">RL</button>
+      <button id="btnMappo" onclick="sendCtrl('toggle_mappo')">MAPPO</button>
+      <button id="sp05" onclick="sendSpeed(0.5)">0.5x</button>
+      <button id="sp1" class="active" onclick="sendSpeed(1.0)">1x</button>
+      <button id="sp2" onclick="sendSpeed(2.0)">2x</button>
+      <button id="btnStats" onclick="toggleStats()">Stats</button>
+      <button id="btnMute" onclick="toggleMute()">Audio: On</button>
+    </div>
+  </div>
+  <div class="stage">
+    <canvas id="pitchCanvas"></canvas>
+    <div class="stats-panel" id="statsPanel">
+      <div class="stats-title" id="statsHeader">BAR vs MAD</div>
+      <div id="statsBody"></div>
+    </div>
+  </div>
+  <div class="scrubber">
+    <span style="font-size:12.5px; color:var(--muted);">Timeline Scrub</span>
+    <input id="scrubRange" type="range" min="0" max="0" value="0" oninput="onScrub(this.value)" />
+    <span id="scrubLabel" style="font-size:12.5px; min-width:72px; text-align:right;">LIVE</span>
+    <button id="btnLive" class="active" onclick="snapLive()">Live</button>
+  </div>
+
+<script>
+const PITCH_L = 105.0, PITCH_W = 68.0, GOAL_W = 7.32, GOAL_H = 2.44, GOAL_D = 2.0;
+const CAM_NAMES = ["Broadcast Wide", "Full Pitch Fixed", "Broadcast Zoom", "Top-Down Tactical"];
+
+const canvas = document.getElementById("pitchCanvas");
+const ctx = canvas.getContext("2d");
+const connDot = document.getElementById("connDot");
+const statsPanel = document.getElementById("statsPanel");
+const statsBody = document.getElementById("statsBody");
+const statsHeader = document.getElementById("statsHeader");
+const scrubRange = document.getElementById("scrubRange");
+const scrubLabel = document.getElementById("scrubLabel");
+
+let camMode = 0;
+let focusX = PITCH_L / 2, focusZ = PITCH_W / 2;
+let prevState = null, currState = null, lastUpdateMs = performance.now();
+let scrubbing = false, scrubState = null;
+let showStats = false;
+let muted = false;
+let audioCtx = null;
+
+// Ring buffer for client-side goal replays
+const goalBuffer = [];
+let replayQueue = [];
+let prevScore = [0, 0];
+
+function ensureAudio() {
+  if (!audioCtx && !muted) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) audioCtx = new AC();
+  }
+}
+
+function playCue(kind) {
+  if (muted) return;
+  ensureAudio();
+  if (!audioCtx) return;
+  if (audioCtx.state === "suspended") audioCtx.resume();
+  const now = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  if (kind === "kick") {
+    osc.frequency.setValueAtTime(140, now);
+    osc.frequency.exponentialRampToValueAtTime(45, now + 0.08);
+    gain.gain.setValueAtTime(0.18, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+    osc.start(now); osc.stop(now + 0.09);
+  } else if (kind === "whistle") {
+    osc.frequency.setValueAtTime(2800, now);
+    gain.gain.setValueAtTime(0.07, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    osc.start(now); osc.stop(now + 0.18);
+  } else if (kind === "post") {
+    osc.frequency.setValueAtTime(520, now);
+    gain.gain.setValueAtTime(0.15, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+    osc.start(now); osc.stop(now + 0.22);
+  } else if (kind === "goal") {
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(240, now);
+    osc.frequency.linearRampToValueAtTime(480, now + 0.35);
+    gain.gain.setValueAtTime(0.20, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.70);
+    osc.start(now); osc.stop(now + 0.70);
+  }
+}
+
+function toggleMute() {
+  muted = !muted;
+  document.getElementById("btnMute").textContent = muted ? "Audio: Off" : "Audio: On";
+  document.getElementById("btnMute").classList.toggle("active", muted);
+}
+
+function toggleStats() {
+  showStats = !showStats;
+  statsPanel.classList.toggle("visible", showStats);
+  document.getElementById("btnStats").classList.toggle("active", showStats);
+}
+
+function setCam(m) {
+  camMode = m;
+  for (let i = 0; i < 4; i++) {
+    document.getElementById("cam" + i).classList.toggle("active", i === m);
+  }
+}
+
+async function sendCtrl(action, value) {
+  try {
+    const res = await fetch("/api/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, value })
+    });
+    const st = await res.json();
+    syncButtons(st);
+  } catch (e) {}
+}
+
+function sendSpeed(v) { sendCtrl("set_speed", v); }
+
+async function onScrub(val) {
+  scrubbing = true;
+  document.getElementById("btnLive").classList.remove("active");
+  try {
+    const res = await fetch("/api/replay?index=" + encodeURIComponent(val));
+    scrubState = await res.json();
+    const s = Math.floor(scrubState.t);
+    scrubLabel.textContent = String(Math.floor(s/60)).padStart(2,"0") + ":" + String(s%60).padStart(2,"0");
+  } catch (e) {}
+}
+
+function snapLive() {
+  scrubbing = false;
+  scrubState = null;
+  scrubLabel.textContent = "LIVE";
+  document.getElementById("btnLive").classList.add("active");
+}
+
+function syncButtons(st) {
+  if (!st) return;
+  document.getElementById("btnPause").textContent = st.paused ? "Resume" : "Pause";
+  document.getElementById("btnPause").classList.toggle("active", !!st.paused);
+  document.getElementById("btnRL").classList.toggle("active", !!st.rl);
+  document.getElementById("btnMappo").classList.toggle("active", !!st.mappo);
+  if (st.formations && st.formations.home) {
+    document.getElementById("formSelect").value = st.formations.home;
+  }
+  document.getElementById("sp05").classList.toggle("active", Math.abs(st.speed - 0.5) < 0.05);
+  document.getElementById("sp1").classList.toggle("active", Math.abs(st.speed - 1.0) < 0.05);
+  document.getElementById("sp2").classList.toggle("active", Math.abs(st.speed - 2.0) < 0.05);
+}
+
+function updateStatsDOM(st) {
+  if (!showStats || !st.stats) return;
+  const h = st.stats.home, a = st.stats.away;
+  const tot = Math.max(0.01, h.possession_seconds + a.possession_seconds);
+  const hp = Math.round(h.possession_seconds / tot * 100), ap = 100 - hp;
+  const hf = st.formations ? st.formations.home : "4-4-2";
+  const af = st.formations ? st.formations.away : "4-4-2";
+  statsHeader.textContent = `BAR (${hf}) vs MAD (${af})`;
+  const rows = [
+    ["Possession", `${hp}%`, `${ap}%`],
+    ["xG", h.xg.toFixed(2), a.xg.toFixed(2)],
+    ["Shots (OT)", `${h.shots} (${h.shots_on_target})`, `${a.shots} (${a.shots_on_target})`],
+    ["Passes", `${h.passes_completed}/${h.passes_attempted}`, `${a.passes_completed}/${a.passes_attempted}`],
+    ["Tackles", h.tackles_won, a.tackles_won],
+    ["Fouls (YC)", `${h.fouls} (${h.yellow_cards})`, `${a.fouls} (${a.yellow_cards})`],
+    ["Offsides", h.offsides, a.offsides],
+  ];
+  statsBody.innerHTML = rows.map(([lbl, hv, av]) =>
+    `<div class="stats-row"><span class="stats-label">${lbl}</span><span>${hv} &nbsp;|&nbsp; ${av}</span></div>`
+  ).join("");
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.key >= "1" && e.key <= "4") setCam(Number(e.key) - 1);
+  else if (e.key === "c" || e.key === "C") setCam((camMode + 1) % 4);
+  else if (e.key === "s" || e.key === "S") toggleStats();
+  else if (e.key === "m" || e.key === "M") toggleMute();
+  else if (e.code === "Space") { e.preventDefault(); sendCtrl("pause"); }
+  else if (e.key === "r" || e.key === "R") sendCtrl("reset");
+});
+
+const es = new EventSource("/stream");
+es.onopen = () => connDot.classList.remove("offline");
+es.onerror = () => connDot.classList.add("offline");
+es.onmessage = (ev) => {
+  const data = JSON.parse(ev.data);
+  prevState = currState || data;
+  currState = data;
+  lastUpdateMs = performance.now();
+  connDot.classList.remove("offline");
+  syncButtons(data);
+  updateStatsDOM(data);
+
+  if (data.cues) {
+    for (const c of data.cues) playCue(c);
+  }
+  goalBuffer.push(data);
+  if (goalBuffer.length > 75) goalBuffer.shift();
+  if (data.score[0] !== prevScore[0] || data.score[1] !== prevScore[1]) {
+    prevScore = [...data.score];
+    if (goalBuffer.length > 12) {
+      replayQueue = goalBuffer.map(f => ({ ...f, banner: "GOAL REPLAY | " + (f.banner || "") }));
+    }
+  }
+  if (typeof data.replay_len === "number") {
+    scrubRange.max = Math.max(0, data.replay_len - 1);
+    if (!scrubbing) scrubRange.value = Math.max(0, data.replay_len - 1);
+  }
+};
+
+function norm(v) {
+  const m = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0]/m, v[1]/m, v[2]/m];
+}
+function cross(a, b) {
+  return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+}
+
+function getCamera(w, h) {
+  let eye, at, up = [0, 1, 0];
+  if (camMode === 0) {
+    const cx = 52.5 + (focusX - 52.5) * 0.42;
+    eye = [cx, 31.0, 91.0]; at = [cx, 0.5, 34.0];
+  } else if (camMode === 1) {
+    eye = [52.5, 43.0, 105.0]; at = [52.5, 0.0, 34.0];
+  } else if (camMode === 2) {
+    const cx = Math.max(24, Math.min(81, focusX));
+    const tz = 34.0 + (focusZ - 34.0) * 0.35;
+    eye = [cx, 17.5, tz + 36.0]; at = [cx, 0.8, tz];
+  } else {
+    eye = [52.5, 92.0, 34.05]; at = [52.5, 0.0, 34.0]; up = [0, 0, -1];
+  }
+  const fwd = norm([at[0]-eye[0], at[1]-eye[1], at[2]-eye[2]]);
+  const right = norm(cross(fwd, up));
+  const camUp = cross(right, fwd);
+  const f = (h / 2) / Math.tan((46 * Math.PI / 180) / 2);
+  return { eye, fwd, right, camUp, f, hw: w / 2, hh: h / 2 };
+}
+
+function proj(cam, wx, wy, wz) {
+  const dx = wx - cam.eye[0], dy = wy - cam.eye[1], dz = wz - cam.eye[2];
+  const cz = dx*cam.fwd[0] + dy*cam.fwd[1] + dz*cam.fwd[2];
+  if (cz <= 0.4) return null;
+  const cx = dx*cam.right[0] + dy*cam.right[1] + dz*cam.right[2];
+  const cy = dx*cam.camUp[0] + dy*cam.camUp[1] + dz*cam.camUp[2];
+  return {
+    x: cam.hw + (cx / cz) * cam.f,
+    y: cam.hh - (cy / cz) * cam.f,
+    d: cz,
+    s: cam.f / cz
+  };
+}
+
+function drawPoly(cam, pts, fill, stroke, lw = 1.5) {
+  const ps = [];
+  for (const [x,y,z] of pts) {
+    const p = proj(cam, x, y, z);
+    if (!p) return;
+    ps.push(p);
+  }
+  ctx.beginPath();
+  ctx.moveTo(ps[0].x, ps[0].y);
+  for (let i = 1; i < ps.length; i++) ctx.lineTo(ps[i].x, ps[i].y);
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+}
+
+function drawLine3D(cam, a, b, color, lw = 1.8) {
+  const pa = proj(cam, a[0], a[1], a[2]);
+  const pb = proj(cam, b[0], b[1], b[2]);
+  if (!pa || !pb) return;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lw;
+  ctx.beginPath();
+  ctx.moveTo(pa.x, pa.y);
+  ctx.lineTo(pb.x, pb.y);
+  ctx.stroke();
+}
+
+function drawPitch(cam) {
+  drawPoly(cam, [[-10,0,-10],[PITCH_L+10,0,-10],[PITCH_L+10,0,PITCH_W+10],[-10,0,PITCH_W+10]], "#16461b", null);
+  const sw = PITCH_L / 18;
+  for (let i = 0; i < 18; i++) {
+    const x0 = i * sw, x1 = x0 + sw;
+    drawPoly(cam, [[x0,0,0],[x1,0,0],[x1,0,PITCH_W],[x0,0,PITCH_W]],
+      i % 2 === 0 ? "#22752a" : "#2a8832", null);
+  }
+  const lc = "rgba(242,246,248,0.92)";
+  drawLine3D(cam, [0,0.02,0], [PITCH_L,0.02,0], lc, 2.0);
+  drawLine3D(cam, [0,0.02,PITCH_W], [PITCH_L,0.02,PITCH_W], lc, 2.0);
+  drawLine3D(cam, [0,0.02,0], [0,0.02,PITCH_W], lc, 2.0);
+  drawLine3D(cam, [PITCH_L,0.02,0], [PITCH_L,0.02,PITCH_W], lc, 2.0);
+  drawLine3D(cam, [PITCH_L/2,0.02,0], [PITCH_L/2,0.02,PITCH_W], lc, 2.0);
+  for (let i = 0; i < 36; i++) {
+    const a1 = 2*Math.PI*i/36, a2 = 2*Math.PI*(i+1)/36;
+    drawLine3D(cam,
+      [52.5 + 9.15*Math.cos(a1), 0.02, 34 + 9.15*Math.sin(a1)],
+      [52.5 + 9.15*Math.cos(a2), 0.02, 34 + 9.15*Math.sin(a2)], lc, 1.8);
+  }
+  for (const [sx, dir] of [[0, 1], [PITCH_L, -1]]) {
+    for (const [bl, bw] of [[16.5, 40.3], [5.5, 18.32]]) {
+      const bx = sx + dir * bl, z0 = (PITCH_W - bw)/2, z1 = (PITCH_W + bw)/2;
+      drawLine3D(cam, [sx,0.02,z0], [bx,0.02,z0], lc, 1.8);
+      drawLine3D(cam, [bx,0.02,z0], [bx,0.02,z1], lc, 1.8);
+      drawLine3D(cam, [bx,0.02,z1], [sx,0.02,z1], lc, 1.8);
+    }
+    const z1 = 34 - GOAL_W/2, z2 = 34 + GOAL_W/2, outX = sx - dir * GOAL_D;
+    drawPoly(cam, [[sx,0,z1],[outX,0,z1],[outX,GOAL_H,z1],[sx,GOAL_H,z1]], "rgba(255,255,255,0.12)", "rgba(220,230,240,0.55)", 1.2);
+    drawPoly(cam, [[sx,0,z2],[outX,0,z2],[outX,GOAL_H,z2],[sx,GOAL_H,z2]], "rgba(255,255,255,0.12)", "rgba(220,230,240,0.55)", 1.2);
+    drawPoly(cam, [[outX,0,z1],[outX,0,z2],[outX,GOAL_H,z2],[outX,GOAL_H,z1]], "rgba(255,255,255,0.15)", "rgba(220,230,240,0.55)", 1.2);
+    drawLine3D(cam, [sx,0,z1], [sx,GOAL_H,z1], "#fff", 3.0);
+    drawLine3D(cam, [sx,0,z2], [sx,GOAL_H,z2], "#fff", 3.0);
+    drawLine3D(cam, [sx,GOAL_H,z1], [sx,GOAL_H,z2], "#fff", 3.0);
+  }
+}
+
+function drawPlayer(cam, p, team) {
+  if (p.so) return;
+  const base = proj(cam, p.x, 0, p.z);
+  const head = proj(cam, p.x, 1.66, p.z);
+  if (!base || !head) return;
+  const isHome = team === "home";
+  const jersey = p.gk ? (isHome ? "#f27514" : "#10ad70") : (isHome ? "#1a52cc" : "#f4f4f8");
+  const stripe = p.gk ? "#222" : (isHome ? "#9e193d" : "#c7a83c");
+  const shorts = p.gk ? "#20242c" : (isHome ? "#142e73" : "#e2e2ea");
+
+  if (p.hb) {
+    ctx.strokeStyle = "rgba(255,224,55,0.9)";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.ellipse(base.x, base.y, base.s * 0.65,
+                camMode === 3 ? base.s * 0.65 : base.s * 0.28, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  if (camMode === 3) {
+    const rr = Math.max(4.5, base.s * 0.36);
+    ctx.fillStyle = jersey;
+    ctx.beginPath();
+    ctx.arc(base.x, base.y, rr, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#111";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.fillStyle = "#dcb08a";
+    ctx.beginPath();
+    ctx.arc(base.x + Math.cos(p.f) * rr * 0.35,
+            base.y + Math.sin(p.f) * rr * 0.35, rr * 0.45, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+
+  const h = Math.max(8, base.y - head.y);
+  const r = h * 0.20;
+
+  ctx.fillStyle = "rgba(0,0,0,0.32)";
+  ctx.beginPath();
+  ctx.ellipse(base.x, base.y, base.s * 0.42, base.s * 0.18, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const swing = Math.sin(p.st) * Math.min(1, p.sp / 5.5) * r * 0.9;
+  ctx.save();
+  ctx.translate(base.x, base.y);
+  if (p.gk && Math.abs(p.dv) > 0.05) {
+    ctx.translate(0, -h * 0.35);
+    ctx.rotate(p.dv * 1.15);
+    ctx.translate(0, h * 0.35);
+  }
+  ctx.strokeStyle = jersey;
+  ctx.lineWidth = Math.max(1.8, r * 0.42);
+  ctx.beginPath();
+  ctx.moveTo(-r*0.42, -h*0.42); ctx.lineTo(-r*0.45 + swing, -2);
+  ctx.moveTo(r*0.42, -h*0.42);  ctx.lineTo(r*0.45 - swing, -2);
+  ctx.stroke();
+  ctx.fillStyle = shorts;
+  ctx.fillRect(-r*0.78, -h*0.48, r*1.56, h*0.16);
+  ctx.fillStyle = jersey;
+  ctx.fillRect(-r*0.85, -h*0.80, r*1.70, h*0.33);
+  if (!p.gk) {
+    ctx.fillStyle = stripe;
+    ctx.fillRect(-r*0.85, -h*0.66, r*1.70, h*0.10);
+  }
+  ctx.fillStyle = "#dcb08a";
+  ctx.beginPath();
+  ctx.arc(0, -h*0.92, r*0.60, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle = "#241914";
+  ctx.beginPath();
+  ctx.arc(0, -h*0.96, r*0.54, Math.PI, Math.PI*2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawBall(cam, b) {
+  const ground = proj(cam, b.x, 0.02, b.z);
+  const ballP = proj(cam, b.x, Math.max(0.28, b.y), b.z);
+  if (!ground || !ballP) return;
+  ctx.strokeStyle = "rgba(255,215,40,0.75)";
+  ctx.lineWidth = 2.0;
+  ctx.beginPath();
+  ctx.ellipse(ground.x, ground.y, ground.s*0.52, ground.s*0.24, 0, 0, Math.PI*2);
+  ctx.stroke();
+
+  const rad = Math.max(4.5, ballP.s * 0.28);
+  ctx.fillStyle = "#fcfcfd";
+  ctx.beginPath();
+  ctx.arc(ballP.x, ballP.y, rad, 0, Math.PI*2);
+  ctx.fill();
+  ctx.strokeStyle = "#181c24";
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  ctx.fillStyle = "#f26b15";
+  ctx.beginPath();
+  ctx.arc(ballP.x + rad*0.22, ballP.y - rad*0.15, rad*0.35, 0, Math.PI*2);
+  ctx.fill();
+}
+
+function drawMinimap(w, h, state) {
+  const mw = 188, mh = 122, mx = w - mw - 16, my = h - mh - 14;
+  ctx.fillStyle = "rgba(10, 18, 14, 0.80)";
+  ctx.strokeStyle = "rgba(180, 210, 190, 0.75)";
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.roundRect(mx, my, mw, mh, 6);
+  ctx.fill(); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(mx + mw/2, my+4); ctx.lineTo(mx + mw/2, my+mh-4);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(mx + mw/2, my + mh/2, 14, 0, Math.PI*2);
+  ctx.stroke();
+
+  const px = (x) => mx + 5 + Math.max(0, Math.min(1, x / PITCH_L)) * (mw - 10);
+  const pz = (z) => my + 5 + Math.max(0, Math.min(1, z / PITCH_W)) * (mh - 10);
+  for (const t of ["home", "away"]) {
+    for (const p of state.players[t]) {
+      if (p.so) continue;
+      ctx.fillStyle = t === "home" ? (p.gk ? "#ff911e" : "#3c8cff") : (p.gk ? "#1ed282" : "#f5f5fa");
+      ctx.beginPath();
+      ctx.arc(px(p.x), pz(p.z), 3, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+  ctx.fillStyle = "#ffe12d";
+  ctx.beginPath();
+  ctx.arc(px(state.ball.x), pz(state.ball.z), 4, 0, Math.PI*2);
+  ctx.fill();
+}
+
+function drawHUD(w, h, state) {
+  const sec = Math.floor(state.t);
+  const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+  const ss = String(sec % 60).padStart(2, "0");
+  const parts = [`BAR  ${state.score[0]} - ${state.score[1]}  MAD`, `${mm}:${ss}`];
+  if (state.carrier) parts.push(state.carrier);
+  parts.push(CAM_NAMES[camMode]);
+  let text = parts.join("   |   ");
+  if (scrubbing) text = "SCRUB   |   " + text;
+  else if (state.paused) text = "PAUSED   |   " + text;
+
+  ctx.font = "bold 16px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+  const tw = ctx.measureText(text).width + 28;
+  ctx.fillStyle = "rgba(12, 16, 26, 0.82)";
+  ctx.strokeStyle = scrubbing ? "rgba(240,190,60,0.9)" : "rgba(70, 130, 235, 0.80)";
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.roundRect(16, 16, tw, 36, 6);
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#f5f8ff";
+  ctx.fillText(text, 30, 40);
+
+  if (state.banner) {
+    ctx.font = "bold 20px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+    const bw = ctx.measureText(state.banner).width + 32;
+    const bx = (w - bw) / 2;
+    ctx.fillStyle = "rgba(16, 22, 34, 0.88)";
+    ctx.strokeStyle = "rgba(240, 190, 60, 0.90)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(bx, 64, bw, 40, 8);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#fff5d2";
+    ctx.fillText(state.banner, bx + 16, 91);
+  }
+}
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+function interpolateState(a, b, f) {
+  if (!a) return b;
+  const out = {
+    ...b,
+    ball: {
+      x: lerp(a.ball.x, b.ball.x, f),
+      y: lerp(a.ball.y, b.ball.y, f),
+      z: lerp(a.ball.z, b.ball.z, f),
+    },
+    players: { home: [], away: [] }
+  };
+  for (const t of ["home", "away"]) {
+    out.players[t] = b.players[t].map((pb, i) => {
+      const pa = a.players[t][i] || pb;
+      return { ...pb, x: lerp(pa.x, pb.x, f), z: lerp(pa.z, pb.z, f) };
+    });
+  }
+  return out;
+}
+
+let replayTick = 0;
+function render(now) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(320, Math.round(rect.width * dpr));
+  const h = Math.max(180, Math.round(rect.height * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const vw = rect.width, vh = rect.height;
+
+  const sky = ctx.createLinearGradient(0, 0, 0, vh);
+  sky.addColorStop(0, "#0a111e");
+  sky.addColorStop(0.5, "#111b2e");
+  sky.addColorStop(1, "#0f2014");
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, vw, vh);
+
+  let st = null;
+  if (scrubbing && scrubState) {
+    st = scrubState;
+  } else if (replayQueue.length > 0) {
+    replayTick = (replayTick + 1) % 2;
+    st = replayQueue[0];
+    if (replayTick === 0) replayQueue.shift();
+  } else if (currState) {
+    const frac = Math.min(1, (now - lastUpdateMs) / (1000 / 30));
+    st = interpolateState(prevState, currState, frac);
+  }
+
+  if (st) {
+    focusX += (st.ball.x - focusX) * 0.12;
+    focusZ += (st.ball.z - focusZ) * 0.12;
+
+    const cam = getCamera(vw, vh);
+    drawPitch(cam);
+
+    const drawables = [];
+    for (const t of ["home", "away"]) {
+      for (const p of st.players[t]) {
+        if (p.so) continue;
+        const cp = proj(cam, p.x, 0.8, p.z);
+        if (cp) drawables.push({ d: cp.d, kind: "p", p, t });
+      }
+    }
+    const bp = proj(cam, st.ball.x, st.ball.y, st.ball.z);
+    if (bp) drawables.push({ d: bp.d, kind: "b", b: st.ball });
+    drawables.sort((u, v) => v.d - u.d);
+
+    for (const item of drawables) {
+      if (item.kind === "p") drawPlayer(cam, item.p, item.t);
+      else drawBall(cam, item.b);
+    }
+
+    drawHUD(vw, vh, st);
+    drawMinimap(vw, vh, st);
+  }
+  requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+</script>
+</body>
+</html>

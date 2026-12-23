@@ -127,18 +127,19 @@ class ActorCritic:
             # --- Critic: MSE loss; d/dvalue = 2 * (value - ret) ---
             d_value = 2.0 * (value - ret)
 
-            # --- Actor: d log pi(a|s) / d logits = (onehot - probs) ---
-            d_logits = np.zeros(self.n_actions, dtype=np.float64)
-            d_logits[action] = 1.0
-            d_logits = (d_logits - probs) * adv
+            # --- Actor: minimize -log pi(a|s) * adv - entropy_coef * H(p) ---
+            # d(-log pi(a|s))/dlogits = probs - onehot
+            d_logits = probs.copy()
+            d_logits[action] -= 1.0
+            d_logits = d_logits * adv
 
             # --- Entropy bonus gradient wrt logits ---
             if self.entropy_coef > 0.0:
                 logp = np.log(probs + 1e-12)
-                # d/dlogits of -sum(p * log p) = -(logp + 1) + p * sum(p * (logp + 1))
-                sum_p_logp_plus_1 = float((probs * (logp + 1.0)).sum())
-                d_entropy = -(logp + 1.0) + probs * sum_p_logp_plus_1
-                d_logits = d_logits + self.entropy_coef * d_entropy
+                entropy = -float((probs * logp).sum())
+                # d(-H(p))/dlogits = probs * (logp + H(p))
+                d_neg_entropy = probs * (logp + entropy)
+                d_logits = d_logits + self.entropy_coef * d_neg_entropy
 
             # Backprop actor + critic into shared trunk via h2
             d_h2 = d_logits @ self.Wa.T + d_value * self.Wc[:, 0]

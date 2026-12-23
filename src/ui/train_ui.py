@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import os
+import random
 import subprocess
 import sys
 import threading
@@ -129,6 +130,7 @@ class TrainController:
 
     def _run(self):
         try:
+            random.seed(self.seed)
             np.random.seed(self.seed)
             env = FootballEnv(learning_team="home", quiet=True)
             obs_dim = env.reset().shape[0]
@@ -222,6 +224,17 @@ class TrainUI:
         self.msg = ""           # transient message
         self.msg_timer = 0
 
+        y_btn = 150
+        self.btn_start = Button(24, y_btn, 145, 40, "Start Training")
+        self.btn_stop = Button(179, y_btn, 95, 40, "Stop", disabled=True)
+        self.btn_watch_latest = Button(284, y_btn, 175, 40, "Watch Latest Model")
+        self.btn_watch_best = Button(469, y_btn, 165, 40, "Watch Best Model")
+        self.btn_quit = Button(WIDTH - 110 - 24, y_btn, 110, 40, "Quit")
+        self.buttons = (
+            self.btn_start, self.btn_stop, self.btn_watch_latest,
+            self.btn_watch_best, self.btn_quit,
+        )
+
     # -- helpers ---------------------------------------------------------- #
     def status_color(self, status):
         return {
@@ -245,7 +258,10 @@ class TrainUI:
             self.set_msg("Invalid numeric config value")
             return
         if episodes < 1 or eval_every < 1 or eval_episodes < 1:
-            self.set_msg("Values must be >= 1")
+            self.set_msg("Episodes, eval every, and eval episodes must be >= 1")
+            return
+        if lr <= 0 or not (0.0 <= gamma <= 1.0) or entropy < 0:
+            self.set_msg("Invalid LR (>0), Gamma (0..1), or Entropy (>=0)")
             return
         self.controller.episodes = episodes
         self.controller.eval_every = eval_every
@@ -261,13 +277,32 @@ class TrainUI:
         self.msg_timer = t
 
     def watch(self, model_path):
-        if not os.path.exists(model_path):
+        project_root = os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        full_model = (model_path if os.path.isabs(model_path)
+                      else os.path.join(project_root, model_path))
+        if not os.path.exists(full_model):
             self.set_msg(f"Model not found: {model_path}")
             return
         self.set_msg(f"Launching watch for {model_path} ...")
-        # Launch the existing console watcher in a new window.
-        subprocess.Popen([sys.executable, "run.py", "watch", model_path,
-                          "--quiet"])
+        run_py = os.path.join(project_root, "run.py")
+        if os.name == "nt":
+            runner = (
+                "import runpy, sys; "
+                "sys.argv = sys.argv[1:]; "
+                "runpy.run_path(sys.argv[0], run_name='__main__'); "
+                "input('\\nPress Enter to close...')"
+            )
+            subprocess.Popen(
+                [sys.executable, "-c", runner, run_py, "watch", full_model],
+                cwd=project_root,
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
+        else:
+            subprocess.Popen(
+                [sys.executable, run_py, "watch", full_model],
+                cwd=project_root,
+            )
 
     # -- drawing ---------------------------------------------------------- #
     def draw_panel(self, x, y, w, h):
@@ -275,21 +310,10 @@ class TrainUI:
         pygame.draw.rect(self.screen, PANEL2, rect, border_radius=8)
         pygame.draw.rect(self.screen, (55, 65, 80), rect, width=1, border_radius=8)
 
-    def draw_button_row(self, y):
-        # left column: training controls
-        self.btn_start = Button(24, y, 150, 40,
-                                "Start Training",
-                                disabled=self.controller.status == "training")
-        self.btn_stop = Button(182, y, 130, 40,
-                               "Stop",
-                               disabled=self.controller.status != "training")
-        self.btn_watch_latest = Button(320, y, 150, 40,
-                                       "Watch Latest Model")
-        self.btn_watch_best = Button(478, y, 140, 40,
-                                     "Watch Best Model")
-        self.btn_quit = Button(WIDTH - 120 - 24, y, 120, 40, "Quit")
-        for b in (self.btn_start, self.btn_stop, self.btn_watch_latest,
-                  self.btn_watch_best, self.btn_quit):
+    def draw_button_row(self):
+        self.btn_start.disabled = self.controller.status == "training"
+        self.btn_stop.disabled = self.controller.status != "training"
+        for b in self.buttons:
             b.draw(self.screen, self.font)
 
     def draw_config(self, y):
@@ -357,10 +381,10 @@ class TrainUI:
                       "Run training to see the graph.", x + 14, y + 42, MUTED)
             return
         # plot area
-        gx = x + 14
+        gx = x + 38
         gy = y + 48
-        gw = w - 28
-        gh = h - 62
+        gw = w - 54
+        gh = h - 70
         eps = [r["ep"] for r in hist]
         rates = [r["win_rate"] for r in hist]
         x_min, x_max = eps[0], eps[-1]
@@ -379,11 +403,11 @@ class TrainUI:
                          (gx + gw, gy + gh), 1)
         pygame.draw.line(self.screen, (55, 65, 80), (gx, gy),
                          (gx, gy + gh), 1)
-        draw_text(self.screen, self.tiny, "0.0", gx - 10, gy + gh - 8, MUTED)
-        draw_text(self.screen, self.tiny, "1.0", gx - 10, gy - 8, MUTED)
-        draw_text(self.screen, self.tiny, str(x_min), gx - 8, gy + gh + 4, MUTED)
+        draw_text(self.screen, self.tiny, "0.0", gx - 28, gy + gh - 8, MUTED)
+        draw_text(self.screen, self.tiny, "1.0", gx - 28, gy - 8, MUTED)
+        draw_text(self.screen, self.tiny, str(x_min), gx - 6, gy + gh + 6, MUTED)
         draw_text(self.screen, self.tiny, str(x_max),
-                  gx + gw - 12, gy + gh + 4, MUTED)
+                  gx + gw - 24, gy + gh + 6, MUTED)
 
         # line
         points = [(px(e), py(r)) for e, r in zip(eps, rates)]
@@ -398,17 +422,17 @@ class TrainUI:
                   x + 14, y + 10, INK)
         snap = self.controller.snapshot()
         hist = snap["history"]
-        show = hist[-8:]
+        show = hist[-12:]
         yy = y + 46
         draw_text(self.screen, self.tiny,
-                  "ep   W  D  L     GF   GA   win%", x + 14, yy, MUTED)
+                  "  ep   W   D   L     GF    GA    win%", x + 14, yy, MUTED)
         yy += 20
         for r in show:
-            line = (f"{r['ep']:>3}  {r['wins']:>2}  {r['draws']:>2}  "
-                    f"{r['losses']:>2}   {r['gf']:>4}  {r['ga']:>4}  "
+            line = (f"{r['ep']:>4}  {r['wins']:>2}  {r['draws']:>2}  "
+                    f"{r['losses']:>2}   {r['gf']:>4.2f}  {r['ga']:>4.2f}  "
                     f"{r['win_rate']*100:>5.1f}%")
             draw_text(self.screen, self.font, line, x + 14, yy, INK)
-            yy += 20
+            yy += 22
 
     def draw(self):
         self.screen.fill(PANEL)
@@ -422,19 +446,16 @@ class TrainUI:
 
         # config
         self.draw_config(110)
-        self.draw_button_row(150)
+        self.draw_button_row()
 
         # status / metrics
         self.draw_status(205)
         self.draw_metrics(205 + 34)
 
-        # right column: graph + log
-        gx = 520
-        gy = 110
-        gw = WIDTH - gx - 24
-        gh = 360
-        self.draw_graph(gx, gy, gw, gh)
-        self.draw_log(24, 300, 460, 380)
+        # bottom columns: log (left) + graph (right)
+        self.draw_log(24, 300, 456, 355)
+        gx = 500
+        self.draw_graph(gx, 300, WIDTH - gx - 24, 355)
 
         # transient message / hint
         if self.msg and self.msg_timer > 0:

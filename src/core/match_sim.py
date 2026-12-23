@@ -349,7 +349,8 @@ class Match:
 
         pressure = distance(dribbler.position, nearest_opponent.position)
         pressure_penalty = clamp((5.0 - pressure) / 5.0, 0.0, 1.0) * 20.0
-        success = random.random() < (dribbler.dribbling / 100) - pressure_penalty
+        success_chance = (dribbler.dribbling - pressure_penalty) / 100
+        success = random.random() < max(success_chance, 0.05)
 
         step = 3 + dribbler.dribbling / 100 * 5
         direction = 1 if team.attacking_goal[0] > dribbler.position[0] else -1
@@ -388,7 +389,7 @@ class Match:
         # a defender next to the shooter cuts conversion down
         nearest_defender = self.closest_to_ball(defending)
         pressure = distance(shooter.position, nearest_defender.position)
-        pressure_factor = clamp(1.0 - pressure / 6.0, 0.2, 1.0)
+        pressure_factor = clamp(pressure / 6.0, 0.2, 1.0)
         # keeper quality directly reduces conversion
         keeper_factor = clamp(1.5 - keeper.goalkeeping / 100.0, 0.35, 1.0)
 
@@ -501,9 +502,24 @@ class Match:
     def advance_minute(self):
         """Resolve one in-game minute: off-ball ticks, then the minute's
         event. Called by play() and by the Pygame front end via update()."""
-        prev_minute = self.minute
         self.minute += 1
         self.possession.possession_minutes += 1
+
+        for _ in range(self.TICKS_PER_MINUTE):
+            self.tick()
+
+        self.ball_carrier = self.closest_to_ball(self.possession)
+
+        event, pass_role = self.decide_event(self.possession)
+        self.forced_action = None
+        self.forced_pass_role = None
+
+        if event == "pass":
+            self.simulate_pass(pass_role=pass_role)
+        elif event == "dribble":
+            self.simulate_dribble()
+        else:
+            self.simulate_shot()
 
         if self.minute == 45:
             if not self.quiet:
@@ -513,24 +529,7 @@ class Match:
                 )
                 print("================================\n")
             self.half_time = True
-
-        # swap ends once play resumes for the second half
-        if prev_minute == 45 and self.minute == 46:
             self.swap_ends()
-
-        for _ in range(self.TICKS_PER_MINUTE):
-            self.tick()
-
-        self.ball_carrier = self.closest_to_ball(self.possession)
-
-        event, pass_role = self.decide_event(self.possession)
-
-        if event == "pass":
-            self.simulate_pass(pass_role=pass_role)
-        elif event == "dribble":
-            self.simulate_dribble()
-        else:
-            self.simulate_shot()
 
         if self.minute >= 90:
             self.finished = True
@@ -581,8 +580,11 @@ class Match:
     def print_stats(self):
         total_possession = self.home.possession_minutes + self.away.possession_minutes
 
-        home_pos = self.home.possession_minutes / total_possession * 100
-        away_pos = self.away.possession_minutes / total_possession * 100
+        if total_possession > 0:
+            home_pos = self.home.possession_minutes / total_possession * 100
+            away_pos = self.away.possession_minutes / total_possession * 100
+        else:
+            home_pos = away_pos = 0.0
 
         print("MATCH STATISTICS")
         print("-" * 35)

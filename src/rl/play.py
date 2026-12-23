@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import os
+import random
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -34,6 +35,7 @@ def main():
     args = parser.parse_args()
 
     if args.seed is not None:
+        random.seed(args.seed)
         np.random.seed(args.seed)
 
     env = FootballEnv(learning_team="home", quiet=args.quiet)
