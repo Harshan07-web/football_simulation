@@ -7,6 +7,7 @@ Usage
     python run.py trials 200          # aggregate statistics over N matches
     python run.py train               # train the RL agent (2000 matches)
     python run.py train --episodes 5000
+    python run.py train-ui            # graphical training dashboard with live stats
     python run.py watch               # watch a trained RL agent play (2D)
     python run.py watch rl/model.npz  # watch a specific model file (2D)
     python run.py console             # text-only 90-minute match
@@ -153,6 +154,9 @@ def main():
             elif a == "--out" and i + 1 < len(args):
                 kwargs["out"] = args[i + 1]
         cmd_train(**kwargs)
+    elif command == "train-ui":
+        from ui.train_ui import main as train_ui_main
+        train_ui_main()
     elif command == "watch":
         model = args[0] if args else "models/model.npz"
         seed = None

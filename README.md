@@ -103,6 +103,13 @@ Train longer with custom settings:
 python run.py train --episodes 5000 --eval-every 100 --eval-episodes 30 --seed 1
 ```
 
+Train with a graphical dashboard (live win-rate graph, evaluation table,
+start/stop controls, and buttons to watch the latest or best model):
+
+```
+python run.py train-ui
+```
+
 Watch a trained agent play:
 
 ```
