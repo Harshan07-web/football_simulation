@@ -9,6 +9,7 @@ Usage
     python run.py train --episodes 5000
     python run.py train3d             # train/fine-tune RL directly in 3D physics
     python run.py train-mappo         # train continuous multi-agent PPO via self-play
+    python run.py eval                # benchmark Heuristic vs RL vs MAPPO in 3D
     python run.py train-ui            # graphical training dashboard with live stats
     python run.py watch               # watch a trained RL agent play (2D)
     python run.py watch rl/model.npz  # watch a specific model file (2D)
@@ -89,6 +90,17 @@ def cmd_train_mappo(*raw_args, **kwargs):
             flag = "--" + k.replace("_", "-")
             argv.extend([flag, str(v)])
     _run_with_argv(mappo_main, argv)
+
+
+def cmd_eval(*raw_args, **kwargs):
+    from rl.eval_bench import main as eval_main
+
+    argv = ["rl/eval_bench.py", *raw_args]
+    for k, v in kwargs.items():
+        if v is not None:
+            flag = "--" + k.replace("_", "-")
+            argv.extend([flag, str(v)])
+    _run_with_argv(eval_main, argv)
 
 
 def cmd_web(*raw_args, **kwargs):
@@ -178,6 +190,8 @@ def main():
         cmd_train3d(*args)
     elif command == "train-mappo":
         cmd_train_mappo(*args)
+    elif command == "eval":
+        cmd_eval(*args)
     elif command == "train-ui":
         from ui.train_ui import main as train_ui_main
         train_ui_main()

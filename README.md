@@ -117,7 +117,8 @@ Train or fine-tune directly inside continuous 3D physics:
 
 ```
 python run.py train3d --init models/model.npz --episodes 60 --out models/model3d.npz
-python run.py train-mappo --episodes 40 --out models/mappo.npz
+python run.py train-mappo --episodes 60 --bc-episodes 12 --out models/mappo.npz
+python run.py eval --episodes 10 --minutes 2
 ```
 
 Train longer with custom settings:

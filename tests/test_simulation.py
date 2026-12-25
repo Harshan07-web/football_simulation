@@ -33,6 +33,7 @@ from render3d.renderer import Renderer3D
 from rl.agent import ActorCritic
 from rl.env import FootballEnv
 from rl.env3d import Football3DEnv
+from rl.eval_bench import evaluate_policy
 from rl.mappo_env import FootballMappoEnv
 from rl.ppo import ContinuousPPO, OBS_DIM_MAPPO, ACT_DIM_MAPPO, compute_gae
 from ui.sound import SoundFX
@@ -294,14 +295,26 @@ class TestPhysicsAndSim3D(unittest.TestCase):
         finally:
             menv.close()
 
-        # Verify Match3D directly with live MAPPO self-play policies
+        # Verify Match3D directly with live MAPPO self-play policies + BC imitation
         sim_mp = Match3D(quiet=True, mappo_home=pol, mappo_away=pol)
         try:
+            obs_t = sim_mp.get_team_mappo_obs("home")
+            teach_t = sim_mp.get_teacher_mappo_actions("home")
+            self.assertEqual(teach_t.shape, (10, ACT_DIM_MAPPO))
+            bc_loss = pol.imitate_batch(obs_t, teach_t, epochs=3, batch_size=10, lr=1e-3)
+            self.assertTrue(np.isfinite(bc_loss))
+            v_loss = pol.update_critic(obs_t, np.zeros(10), epochs=2, batch_size=10)
+            self.assertTrue(np.isfinite(v_loss))
             for _ in range(30):
                 sim_mp.step_physics(1.0 / PHYSICS_HZ)
             self.assertGreater(sim_mp.elapsed_seconds, 0.4)
         finally:
             sim_mp.disconnect()
+
+        # Verify evaluation benchmark runner
+        bench = evaluate_policy("heuristic", episodes=1, minutes=1, seed=0)
+        self.assertEqual(bench["episodes"], 1)
+        self.assertGreaterEqual(bench["poss"], 0.0)
 
 
 class TestRenderer3DAndWebServer(unittest.TestCase):

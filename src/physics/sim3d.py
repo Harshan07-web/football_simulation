@@ -482,10 +482,10 @@ class Match3D:
                     d = math.sqrt(d2)
                     if d < 1e-4:
                         nx, nz = 1.0, 0.0
-                        overlap = min_dist * 0.5
+                        overlap = min_dist * 0.5 + 0.002
                     else:
                         nx, nz = dx / d, dz / d
-                        overlap = (min_dist - d) * 0.5
+                        overlap = (min_dist - d) * 0.5 + 0.002
 
                     self.physics.shift_player_position(ta, ia, -nx * overlap, -nz * overlap)
                     self.physics.shift_player_position(tb, ib, nx * overlap, nz * overlap)
@@ -498,6 +498,8 @@ class Match3D:
                         imp = -0.45 * rel_vn
                         self._vel[ta][ia] = (vax - imp * nx, vaz - imp * nz)
                         self._vel[tb][ib] = (vbx + imp * nx, vbz + imp * nz)
+                        self.physics.set_player_velocity(ta, ia, *self._vel[ta][ia])
+                        self.physics.set_player_velocity(tb, ib, *self._vel[tb][ib])
 
     # ------------------------------------------------------------------ #
     # expected goals (xG) & passing-lane occlusion
@@ -1076,7 +1078,7 @@ class Match3D:
     # Continuous MAPPO observations & steering
     # ------------------------------------------------------------------ #
     def get_team_mappo_obs(self, team_name: str) -> np.ndarray:
-        """Return (10, 26) canonical observations (+X always attacks goal)."""
+        """Return (10, 28) canonical observations (+X always attacks goal)."""
         opp_name = "away" if team_name == "home" else "home"
         dir_x = 1.0 if team_name == "home" else -1.0
         ball = self.physics.get_ball_state()
@@ -1103,13 +1105,21 @@ class Match3D:
         opp_xs_sorted = sorted(canon_x(ox) for ox, _ in opp_pos)
         offside_line = opp_xs_sorted[-2]
 
+        ball_dists = sorted(
+            (math.hypot(my_pos[j][0] - bx, my_pos[j][1] - bz), j)
+            for j in range(10) if not self._sent_off[team_name][j]
+        )
+        closest_idx = ball_dists[0][1] if ball_dists else 0
+
         obs_list = []
         for i in range(10):
+            pl = self._player_obj(team_name, i)
             px, pz = canon_x(my_pos[i][0]), canon_z(my_pos[i][1])
             pvx, pvz = self._vel[team_name][i][0] * dir_x, self._vel[team_name][i][1] * dir_x
             has_ball = 1.0 if self._carrier == (team_name, i) else 0.0
+            is_chaser = 1.0 if i == closest_idx else 0.0
+            canon_base_w = pl.base_width if dir_x > 0 else (PITCH_WIDTH - pl.base_width)
 
-            # 2 nearest active teammates
             mates = []
             for j in range(10):
                 if j == i or self._sent_off[team_name][j]:
@@ -1120,7 +1130,6 @@ class Match3D:
             while len(mates) < 2:
                 mates.append((50.0, 0.0, 0.0))
 
-            # 2 nearest active opponents
             opps = []
             for j in range(11):
                 if self._sent_off[opp_name][j]:
@@ -1142,6 +1151,10 @@ class Match3D:
                 pvz / 8.0,
                 self._stamina[team_name][i],
                 has_ball,
+                pl.base_line,
+                canon_base_w / PITCH_WIDTH,
+                is_chaser,
+                team_poss,
                 (cbx - px) / PITCH_LENGTH,
                 (cbz - pz) / PITCH_WIDTH,
                 cbvx / 25.0,
@@ -1155,13 +1168,11 @@ class Match3D:
                 1.0 if mates[0][1] > 0 else 0.0,
                 mates[1][1] / PITCH_LENGTH,
                 mates[1][2] / PITCH_WIDTH,
-                1.0 if mates[1][1] > 0 else 0.0,
                 opps[0][1] / PITCH_LENGTH,
                 opps[0][2] / PITCH_WIDTH,
                 min(opps[0][0], 25.0) / 25.0,
                 opps[1][1] / PITCH_LENGTH,
-                opps[1][2] / PITCH_WIDTH,
-                score_diff + 0.0 * team_poss + clamp((px - offside_line) / 20.0, -1.0, 1.0) * 0.25,
+                score_diff + clamp((px - offside_line) / 20.0, -1.0, 1.0) * 0.25,
             ]
             obs_list.append(vec)
         return np.asarray(obs_list, dtype=np.float64)
@@ -1184,6 +1195,125 @@ class Match3D:
     def set_mappo_actions(self, team_name: str, actions: np.ndarray):
         """Inject external MAPPO action matrix (10, 6) during training."""
         self._mappo_actions[team_name] = actions
+
+    def _heuristic_outfield_target(self, team_name: str, idx: int, positions: dict,
+                                   bx: float, bz: float, bvx: float, bvz: float,
+                                   chasers: dict, second_chasers: dict,
+                                   in_poss: bool) -> tuple[tuple[float, float], float]:
+        own_x = 0.0 if team_name == "home" else PITCH_LENGTH
+        opp_x = PITCH_LENGTH if team_name == "home" else 0.0
+        dir_x = 1.0 if team_name == "home" else -1.0
+        cur_pos = positions[team_name][idx]
+        pl = self._player_obj(team_name, idx)
+        stam_scale = 0.78 + 0.22 * self._stamina[team_name][idx]
+        max_spd = (5.4 + pl.max_speed * 1.45) * stam_scale
+
+        if self._carrier == (team_name, idx):
+            return self._dribble_target(team_name, cur_pos, opp_x, dir_x), max_spd * 0.94
+        if chasers[team_name] == idx and (
+            self._carrier is None or self._carrier[0] != team_name
+        ):
+            lead_x = clamp(bx + bvx * 0.22, 1.0, PITCH_LENGTH - 1.0)
+            lead_z = clamp(bz + bvz * 0.22, 1.0, PITCH_WIDTH - 1.0)
+            return (lead_x, lead_z), max_spd
+        if not in_poss and second_chasers[team_name] == idx:
+            tx = clamp(bx - dir_x * 6.5, 4.0, PITCH_LENGTH - 4.0)
+            tz = clamp(bz + (PITCH_CENTER_Z - bz) * 0.3, 4.0, PITCH_WIDTH - 4.0)
+            return (tx, tz), max_spd * 0.88
+        target = self._tactical_target(
+            team_name, idx, pl, cur_pos, positions[team_name],
+            bx, bz, own_x, dir_x, in_poss)
+        d_target = math.hypot(target[0] - cur_pos[0], target[1] - cur_pos[1])
+        return target, max_spd * (0.92 if d_target > 6.0 else 0.72)
+
+    def get_teacher_mappo_actions(self, team_name: str) -> np.ndarray:
+        """Compute canonical (10, 6) heuristic teacher actions for imitation."""
+        ball = self.physics.get_ball_state()
+        bx, bz = ball["position"]
+        bvx, bvz = ball["velocity"]
+        dir_x = 1.0 if team_name == "home" else -1.0
+        opp_x = PITCH_LENGTH if team_name == "home" else 0.0
+        opp_team = "away" if team_name == "home" else "home"
+        poss_team = self._carrier[0] if self._carrier is not None else self._last_touch_team
+        in_poss = (poss_team == team_name)
+
+        positions = {
+            t: [self.physics.get_player_state(t, j)["position"] for j in range(11)]
+            for t in ("home", "away")
+        }
+        chasers = {}
+        second_chasers = {}
+        for t in ("home", "away"):
+            dists = sorted(
+                (math.hypot(positions[t][j][0] - bx, positions[t][j][1] - bz), j)
+                for j in range(10) if not self._sent_off[t][j]
+            )
+            chasers[t] = dists[0][1] if dists else 0
+            second_chasers[t] = dists[1][1] if len(dists) > 1 else chasers[t]
+
+        out = np.zeros((10, 6), dtype=np.float64)
+        for i in range(10):
+            if self._sent_off[team_name][i]:
+                continue
+            cur_pos = positions[team_name][i]
+            pl = self._player_obj(team_name, i)
+            max_spd = (5.4 + pl.max_speed * 1.45) * (0.78 + 0.22 * self._stamina[team_name][i])
+            target, speed = self._heuristic_outfield_target(
+                team_name, i, positions, bx, bz, bvx, bvz, chasers, second_chasers, in_poss)
+
+            # Residual target = 0 during imitation (0 residual = match heuristic base)
+            mx, mz = 0.0, 0.0
+
+            kick_gate = -0.75
+            # Default aim points toward opponent goal rather than zero/backward
+            gd = max(0.1, math.hypot(opp_x - cur_pos[0], PITCH_CENTER_Z - cur_pos[1]))
+            ax = ((opp_x - cur_pos[0]) / gd) * dir_x
+            az = ((PITCH_CENTER_Z - cur_pos[1]) / gd) * dir_x
+            pwr_act = 0.2
+
+            if self._carrier == (team_name, i):
+                goal_dist = math.hypot(opp_x - cur_pos[0], PITCH_CENTER_Z - cur_pos[1])
+                nearest_opp = min(
+                    math.hypot(positions[opp_team][j][0] - cur_pos[0],
+                               positions[opp_team][j][1] - cur_pos[1])
+                    for j in range(10) if not self._sent_off[opp_team][j]
+                )
+                xg = self._compute_shot_xg(team_name, cur_pos)
+                if goal_dist < 26.5 and abs(cur_pos[1] - PITCH_CENTER_Z) < 18.0 and xg > 0.04:
+                    aim_z = PITCH_CENTER_Z + random.choice([-1.0, 1.0]) * random.uniform(0.8, 2.4)
+                    tx, tz = opp_x + dir_x * 1.5, aim_z
+                    d = max(0.1, math.hypot(tx - bx, tz - bz))
+                    kick_gate = 0.80
+                    ax = ((tx - bx) / d) * dir_x
+                    az = ((tz - bz) / d) * dir_x
+                    spd = clamp(21.5 + pl.shooting * 0.09, 21.0, 29.5)
+                    pwr_act = clamp(((spd - 11.0) / 18.0) * 2.0 - 1.0, 0.50, 0.95)
+                else:
+                    pass_info = self._choose_pass_target(team_name, i)
+                    should_pass = False
+                    if pass_info is not None:
+                        _, (tx, tz) = pass_info
+                        prog = (tx - bx) * dir_x
+                        clr = self._lane_clearance(bx, bz, tx, tz, opp_team)
+                        if nearest_opp < 4.2 or (prog > 12.0 and clr > 3.2 and goal_dist > 30.0):
+                            should_pass = True
+                    if should_pass:
+                        d = max(0.1, math.hypot(tx - bx, tz - bz))
+                        kick_gate = 0.65
+                        ax = ((tx - bx) / d) * dir_x
+                        az = ((tz - bz) / d) * dir_x
+                        spd = clamp(10.5 + d * 0.30, 11.0, 22.0)
+                        pwr_act = clamp(((spd - 11.0) / 18.0) * 2.0 - 1.0, -0.95, 0.40)
+
+            out[i] = [
+                clamp(mx, -0.95, 0.95),
+                clamp(mz, -0.95, 0.95),
+                kick_gate,
+                clamp(ax, -0.95, 0.95),
+                clamp(az, -0.95, 0.95),
+                pwr_act,
+            ]
+        return out
 
     # ------------------------------------------------------------------ #
     # continuous player steering & ballistic goalkeeper AI
@@ -1232,40 +1362,22 @@ class Match3D:
                 if i == 10:
                     target, speed = self._gk_target(
                         team_name, cur_pos, bx, bz, own_x, dir_x, max_spd)
-                elif mappo_act is not None:
-                    # Continuous MAPPO steering in canonical frame -> world frame
-                    mx = float(clamp(mappo_act[i, 0], -1.0, 1.0)) * dir_x
-                    mz = float(clamp(mappo_act[i, 1], -1.0, 1.0)) * dir_x
-                    mag = math.hypot(mx, mz)
-                    if mag > 0.08:
-                        target = (
-                            clamp(cur_pos[0] + mx / mag * 6.0, 1.0, PITCH_LENGTH - 1.0),
-                            clamp(cur_pos[1] + mz / mag * 6.0, 1.5, PITCH_WIDTH - 1.5),
-                        )
-                        speed = max_spd * min(1.0, mag)
-                    else:
-                        target, speed = cur_pos, 0.0
-                elif self._carrier == (team_name, i):
-                    target = self._dribble_target(team_name, cur_pos, opp_x, dir_x)
-                    speed = max_spd * 0.94
-                elif chasers[team_name] == i and (
-                    self._carrier is None or self._carrier[0] != team_name
-                ):
-                    lead_x = clamp(bx + bvx * 0.22, 1.0, PITCH_LENGTH - 1.0)
-                    lead_z = clamp(bz + bvz * 0.22, 1.0, PITCH_WIDTH - 1.0)
-                    target = (lead_x, lead_z)
-                    speed = max_spd
-                elif not in_poss and second_chasers[team_name] == i:
-                    tx = clamp(bx - dir_x * 6.5, 4.0, PITCH_LENGTH - 4.0)
-                    tz = clamp(bz + (PITCH_CENTER_Z - bz) * 0.3, 4.0, PITCH_WIDTH - 4.0)
-                    target = (tx, tz)
-                    speed = max_spd * 0.88
                 else:
-                    target = self._tactical_target(
-                        team_name, i, pl, cur_pos, positions[team_name],
-                        bx, bz, own_x, dir_x, in_poss)
-                    d_target = math.hypot(target[0] - cur_pos[0], target[1] - cur_pos[1])
-                    speed = max_spd * (0.92 if d_target > 6.0 else 0.72)
+                    base_target, base_speed = self._heuristic_outfield_target(
+                        team_name, i, positions, bx, bz, bvx, bvz,
+                        chasers, second_chasers, in_poss)
+                    if mappo_act is not None:
+                        # Residual MAPPO steering around base tactical target
+                        rmx = float(clamp(mappo_act[i, 0], -1.0, 1.0)) * dir_x
+                        rmz = float(clamp(mappo_act[i, 1], -1.0, 1.0)) * dir_x
+                        target = (
+                            clamp(base_target[0] + rmx * 3.5, 1.0, PITCH_LENGTH - 1.0),
+                            clamp(base_target[1] + rmz * 3.5, 1.5, PITCH_WIDTH - 1.5),
+                        )
+                        rmag = math.hypot(rmx, rmz)
+                        speed = clamp(base_speed + rmag * 0.8, base_speed * 0.75, max_spd)
+                    else:
+                        target, speed = base_target, base_speed
 
                 self._steer_player(team_name, i, cur_pos, target, speed, dt)
 
@@ -1449,20 +1561,23 @@ class Match3D:
                     ax, az = dir_x, 0.0
                 ball = self.physics.get_ball_state()
                 bx, bz = ball["position"]
-                tx = clamp(bx + ax * 28.0, 0.0, PITCH_LENGTH)
-                tz = clamp(bz + az * 28.0, 1.0, PITCH_WIDTH - 1.0)
+                tx = bx + ax * 28.0
+                tz = bz + az * 28.0
                 speed = 11.0 + pwr * 18.0
-                loft = 0.6 + pwr * 3.8
-                if goal_dist < 28.0 and (ax * dir_x) > 0.3:
+                is_shot = (goal_dist < 28.0 and (ax * dir_x) > 0.35 and pwr > 0.42)
+                if is_shot:
+                    loft = 1.4 + pwr * 2.4
+                    curve = clamp(az * 8.0, -10.0, 10.0) if goal_dist > 15.0 else 0.0
                     self.stats[c_team]["shots"] += 1
                     self.stats[c_team]["xg"] = round(
                         self.stats[c_team]["xg"] + self._compute_shot_xg(c_team, c_pos), 3)
                     self._pending_shot = c_team
                 else:
+                    loft = 0.35 if pwr < 0.45 else (0.6 + (pwr - 0.45) * 4.0)
+                    curve = 0.0
                     self.stats[c_team]["passes_attempted"] += 1
                     self._pending_pass = (c_team, c_idx)
-                self._launch_ball_to(bx, bz, tx, tz, speed, loft,
-                                     curve_spin=(az * 10.0))
+                self._launch_ball_to(bx, bz, tx, tz, speed, loft, curve_spin=curve)
                 self._facing[c_team][c_idx] = math.atan2(az, ax)
                 self._kick_anim[c_team][c_idx] = 0.28
                 self._carrier = None
@@ -1545,9 +1660,7 @@ class Match3D:
         self._kick_lockout = 0.25
         self._emit_audio("kick")
 
-    def _perform_pass(self, team_name: str, idx: int, pass_role=None,
-                      check_offside: bool = True):
-        pl = self._player_obj(team_name, idx)
+    def _choose_pass_target(self, team_name: str, idx: int, pass_role=None):
         ball = self.physics.get_ball_state()
         bx, bz = ball["position"]
         dir_x = 1.0 if team_name == "home" else -1.0
@@ -1556,7 +1669,7 @@ class Match3D:
         candidates = [j for j in range(10)
                       if j != idx and not self._sent_off[team_name][j]]
         if not candidates:
-            return
+            return None
         if pass_role:
             role_cands = [j for j in candidates
                           if self._player_obj(team_name, j).role == pass_role]
@@ -1599,6 +1712,20 @@ class Match3D:
                     best_score = score
                     best_j = j
                     best_target = (cand_x, cand_z)
+        return best_j, best_target
+
+    def _perform_pass(self, team_name: str, idx: int, pass_role=None,
+                      check_offside: bool = True):
+        pl = self._player_obj(team_name, idx)
+        ball = self.physics.get_ball_state()
+        bx, bz = ball["position"]
+        dir_x = 1.0 if team_name == "home" else -1.0
+        opp_team = "away" if team_name == "home" else "home"
+
+        picked = self._choose_pass_target(team_name, idx, pass_role=pass_role)
+        if picked is None:
+            return
+        best_j, best_target = picked
 
         rx, rz = self.physics.get_player_state(team_name, best_j)["position"]
         self._pending_offside = None

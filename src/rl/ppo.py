@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-OBS_DIM_MAPPO = 26
+OBS_DIM_MAPPO = 28
 ACT_DIM_MAPPO = 6
 _LOG_2PI = float(np.log(2.0 * np.pi))
 
@@ -251,6 +251,122 @@ class ContinuousPPO:
                 )
                 self._adam_step(grads)
         return last_info
+
+    def imitate_batch(self, obs, target_actions, epochs=12, batch_size=256, lr=1.5e-3):
+        """Supervised behavioral-cloning warm-start for actor mean network.
+
+        Balances kick frames and movement frames so rare kick decisions are
+        learned cleanly alongside 10-player off-ball positioning.
+        """
+        obs = np.asarray(obs, dtype=np.float64)
+        targets = np.clip(np.asarray(target_actions, dtype=np.float64), -0.95, 0.95)
+        n = obs.shape[0]
+        if n == 0:
+            return 0.0
+
+        shot_idx = np.where(targets[:, 2] >= 0.74)[0]
+        pass_idx = np.where((targets[:, 2] > 0.0) & (targets[:, 2] < 0.74))[0]
+        kick_idx = np.where(targets[:, 2] > 0.0)[0]
+        move_idx = np.where(targets[:, 2] <= 0.0)[0]
+
+        saved_lr = self.lr
+        self.lr = lr
+        last_loss = 0.0
+        try:
+            steps_per_epoch = max(1, n // batch_size)
+            for _ in range(epochs):
+                for _ in range(steps_per_epoch):
+                    if len(shot_idx) > 0 and len(pass_idx) > 0 and len(move_idx) > 0:
+                        q = batch_size // 4
+                        s_sel = np.random.choice(shot_idx, size=q, replace=True)
+                        p_sel = np.random.choice(pass_idx, size=q, replace=True)
+                        m_sel = np.random.choice(move_idx, size=batch_size - 2 * q, replace=True)
+                        idx = np.concatenate([s_sel, p_sel, m_sel])
+                    elif len(kick_idx) > 0 and len(move_idx) > 0:
+                        half = batch_size // 2
+                        k_sel = np.random.choice(kick_idx, size=half, replace=True)
+                        m_sel = np.random.choice(move_idx, size=batch_size - half, replace=True)
+                        idx = np.concatenate([k_sel, m_sel])
+                    else:
+                        idx = np.random.choice(n, size=min(batch_size, n), replace=False)
+
+                    xb = obs[idx]
+                    yb = targets[idx]
+                    b = xb.shape[0]
+
+                    mu, _, _, cache = self.forward_batch(xb)
+                    x, ha1, ha2, _, _, _, _, _, _ = cache
+
+                    is_kick = (yb[:, 2] > 0.0).astype(np.float64)
+                    weights = np.ones_like(yb)
+                    weights[:, 2] = 2.0
+                    weights[:, 3:] = 0.25 + 2.75 * is_kick[:, None]
+
+                    diff = (mu - yb) * weights
+                    last_loss = float((diff * (mu - yb)).mean())
+                    d_mu = (2.0 / (b * self.act_dim)) * diff
+                    d_zmu = d_mu * _tanh_grad(mu)
+
+                    g_Wmu = ha2.T @ d_zmu
+                    g_bmu = d_zmu.sum(axis=0)
+                    d_ha2 = d_zmu @ self.Wmu.T
+                    d_za2 = d_ha2 * _tanh_grad(ha2)
+                    g_Wa2 = ha1.T @ d_za2
+                    g_ba2 = d_za2.sum(axis=0)
+                    d_ha1 = d_za2 @ self.Wa2.T
+                    d_za1 = d_ha1 * _tanh_grad(ha1)
+                    g_Wa1 = x.T @ d_za1
+                    g_ba1 = d_za1.sum(axis=0)
+
+                    grads = {name: np.zeros_like(p) for name, p in self._params().items()}
+                    grads.update({
+                        "Wa1": g_Wa1, "ba1": g_ba1,
+                        "Wa2": g_Wa2, "ba2": g_ba2,
+                        "Wmu": g_Wmu, "bmu": g_bmu,
+                    })
+                    self._adam_step(grads)
+        finally:
+            self.lr = saved_lr
+        return last_loss
+
+    def update_critic(self, obs, returns, epochs=5, batch_size=256):
+        """Calibrate critic value network before PPO policy updates."""
+        obs = np.asarray(obs, dtype=np.float64)
+        returns = np.asarray(returns, dtype=np.float64)
+        n = obs.shape[0]
+        if n == 0:
+            return 0.0
+        last_vloss = 0.0
+        for _ in range(epochs):
+            perm = np.random.permutation(n)
+            for start in range(0, n, batch_size):
+                idx = perm[start:start + batch_size]
+                xb = obs[idx]
+                rb = returns[idx]
+                b = xb.shape[0]
+                _, _, val, cache = self.forward_batch(xb)
+                x, _, _, _, hc1, hc2, _, _, _ = cache
+                last_vloss = float(((val - rb) ** 2).mean())
+                d_val = (2.0 / b) * (val - rb)[:, None]
+                g_Wv = hc2.T @ d_val
+                g_bv = d_val.sum(axis=0)
+                d_hc2 = d_val @ self.Wv.T
+                d_zc2 = d_hc2 * _tanh_grad(hc2)
+                g_Wc2 = hc1.T @ d_zc2
+                g_bc2 = d_zc2.sum(axis=0)
+                d_hc1 = d_zc2 @ self.Wc2.T
+                d_zc1 = d_hc1 * _tanh_grad(hc1)
+                g_Wc1 = x.T @ d_zc1
+                g_bc1 = d_zc1.sum(axis=0)
+
+                grads = {name: np.zeros_like(p) for name, p in self._params().items()}
+                grads.update({
+                    "Wc1": g_Wc1, "bc1": g_bc1,
+                    "Wc2": g_Wc2, "bc2": g_bc2,
+                    "Wv": g_Wv, "bv": g_bv,
+                })
+                self._adam_step(grads)
+        return last_vloss
 
     # ------------------------------------------------------------------ #
     # save / load

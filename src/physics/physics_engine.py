@@ -220,11 +220,12 @@ class PhysicsEngine:
             body_id, -1,
             lateralFriction=0.8,
             rollingFriction=0.0,
+            activationState=p.ACTIVATION_STATE_DISABLE_SLEEPING,
             physicsClientId=self.physics_client,
         )
         p.setCollisionFilterGroupMask(
             body_id, -1, GROUP_PLAYER,
-            GROUP_PITCH | GROUP_BALL | GROUP_PLAYER,
+            GROUP_BALL,
             physicsClientId=self.physics_client,
         )
         self._player_ids.setdefault(team, []).append(body_id)
@@ -279,14 +280,20 @@ class PhysicsEngine:
 
     def shift_player_position(self, team: str, index: int,
                               dx: float, dz: float):
-        """Nudge a player horizontally (used for physical body separation)."""
+        """Nudge a player horizontally while preserving velocity."""
         body_id = self._player_ids[team][index]
         pos, orn = p.getBasePositionAndOrientation(
+            body_id, physicsClientId=self.physics_client)
+        lin_vel, ang_vel = p.getBaseVelocity(
             body_id, physicsClientId=self.physics_client)
         nx = max(0.0, min(PITCH_LENGTH, pos[0] + dx))
         nz = max(0.0, min(PITCH_WIDTH, pos[2] + dz))
         p.resetBasePositionAndOrientation(
             body_id, [nx, pos[1], nz], orn,
+            physicsClientId=self.physics_client,
+        )
+        p.resetBaseVelocity(
+            body_id, lin_vel, ang_vel,
             physicsClientId=self.physics_client,
         )
 
