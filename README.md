@@ -223,11 +223,3 @@ This project is licensed under the MIT License. See LICENSE.
 Harshan — https://github.com/Harshan07-web
 
 ---
-
-### Items you may want to add
-
-- Add a `requirements-dev.txt` with test dependencies (pytest) if you expand the test suite.
-- Document the exact observation and action spaces used by the RL agent for contributors who want to retrain or modify the policy.
-- Add screenshots or a short GIF of the 2D and 3D match views.
-- Add a `docker-compose.yml` or `Dockerfile` if you want to ship the 3D viewer with PyBullet and OpenGL dependencies pre-installed.
-- Add a `CONTRIBUTING.md` with guidelines for RL training experiments.
